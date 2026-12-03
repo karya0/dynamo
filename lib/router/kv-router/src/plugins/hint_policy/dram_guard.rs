@@ -30,9 +30,10 @@ use std::sync::{Arc, OnceLock};
 
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hints::KvSourceLocationsPayload;
+use dynamo_router_protocol::identity::{RoutingPartitionId, RoutingPartitionRef};
 use dynamo_scheduler::RequestChain;
 use dynamo_tokens::SequenceHash;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use super::kv_fetch::{fetch_action, kvcr_fetch};
 use super::{
@@ -68,7 +69,7 @@ fn prefetch_action(destination: &str, block_hashes: &[ExternalSequenceBlockHash]
     )
 }
 
-/// What this router knows about the Guard. One per process, shared by every partition.
+/// What this router knows about the Guard. One per routing partition.
 #[derive(Default)]
 pub struct GuardInventory {
     state: RwLock<GuardState>,
@@ -133,10 +134,19 @@ impl GuardInventory {
     }
 }
 
-/// The process's Guard inventory, which the router host's registrar subscriber feeds.
-pub fn guard_inventory() -> Arc<GuardInventory> {
-    static INVENTORY: OnceLock<Arc<GuardInventory>> = OnceLock::new();
-    Arc::clone(INVENTORY.get_or_init(Default::default))
+/// The Guard inventory of one routing partition, which the router host's registrar subscriber
+/// feeds. Each partition has its own, so one model's learned hashes and Guard endpoint never
+/// reach another's.
+pub fn guard_inventory(partition: RoutingPartitionRef<'_>) -> Arc<GuardInventory> {
+    static INVENTORIES: OnceLock<Mutex<HashMap<RoutingPartitionId, Arc<GuardInventory>>>> =
+        OnceLock::new();
+    let mut inventories = INVENTORIES.get_or_init(Default::default).lock();
+    if let Some(inventory) = inventories.get(&partition.into_owned()) {
+        return Arc::clone(inventory);
+    }
+    let inventory = Arc::<GuardInventory>::default();
+    inventories.insert(partition.into_owned(), Arc::clone(&inventory));
+    inventory
 }
 
 /// What one booking sends to and from the Guard.
@@ -330,9 +340,11 @@ pub(crate) fn register(registry: &mut RouterPluginRegistry) -> Result<(), HintPo
                     "guard_endpoint must not be empty",
                 ));
             }
-            Ok(HintPolicyConstructor::shared(DramGuard {
-                parameters,
-                inventory: guard_inventory(),
+            Ok(HintPolicyConstructor::new(move |_, _, partition| {
+                Arc::new(DramGuard {
+                    parameters: parameters.clone(),
+                    inventory: guard_inventory(partition),
+                })
             }))
         }),
         [],
@@ -344,6 +356,21 @@ mod tests {
     use super::*;
     use dynamo_kv_hints::KvHint;
     use dynamo_router_protocol::worker::WorkerWithDpRank;
+
+    #[test]
+    fn inventories_are_scoped_per_partition() {
+        let a = guard_inventory(RoutingPartitionRef::new("model-a", "default"));
+        let b = guard_inventory(RoutingPartitionRef::new("model-b", "default"));
+        a.apply_keys(
+            &["7".to_string(), "endpoint=tcp://guard-a:1".to_string()],
+            &[],
+        );
+        assert_eq!(a.held_blocks(), 1);
+        assert_eq!(b.held_blocks(), 0);
+        assert_eq!(b.endpoint(), None);
+        let again = guard_inventory(RoutingPartitionRef::new("model-a", "default"));
+        assert!(Arc::ptr_eq(&a, &again));
+    }
 
     fn hashes(range: std::ops::Range<u64>) -> Vec<ExternalSequenceBlockHash> {
         range.map(ExternalSequenceBlockHash).collect()

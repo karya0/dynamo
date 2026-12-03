@@ -824,7 +824,12 @@ impl KvRouter {
             .names(worker_type)
             .contains(&dynamo_kv_router::plugins::experimental::dram_guard::POLICY_TYPE)
         {
-            dram_guard::start_subscriber(component, cancellation_token.child_token());
+            let partition = embedded::embedded_partition_key(model_name.as_deref());
+            dram_guard::start_subscriber(
+                component,
+                partition.as_ref(),
+                cancellation_token.child_token(),
+            );
         }
         let min_initial_workers = min_initial_workers_from_env()?;
         let session_prefix_index = kv_router_config

@@ -6,13 +6,15 @@
 //! The registrar (`components/src/dynamo/dram_guard/registrar.py`) publishes on the event plane
 //! of the endpoint `<namespace>.dram_guard.inventory`, reusing the multimodal embedding cache's
 //! delta event: `added_keys` and `removed_keys` hold decimal engine block hashes and one
-//! `endpoint=<Guard KV control endpoint>` key. This task applies every event to the process's
-//! [`GuardInventory`](dynamo_kv_router::plugins::experimental::dram_guard::GuardInventory).
+//! `endpoint=<Guard KV control endpoint>` key. This task applies every event to the
+//! [`GuardInventory`](dynamo_kv_router::plugins::experimental::dram_guard::GuardInventory)
+//! of the router's own routing partition.
 //! Events lost while it reconnects are not replayed.
 
 use std::time::Duration;
 
 use dynamo_kv_router::plugins::experimental::dram_guard::guard_inventory;
+use dynamo_router_protocol::identity::RoutingPartitionRef;
 use dynamo_runtime::CancellationToken;
 use dynamo_runtime::component::Component;
 use dynamo_runtime::protocols::EndpointId;
@@ -29,15 +31,19 @@ pub const DRAM_GUARD_ENDPOINT: &str = "inventory";
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Subscribe to the registrar in `component`'s namespace until `cancel` fires.
-pub(crate) fn start_subscriber(component: &Component, cancel: CancellationToken) {
+pub(crate) fn start_subscriber(
+    component: &Component,
+    partition: RoutingPartitionRef<'_>,
+    cancel: CancellationToken,
+) {
     let drt = component.drt().clone();
     let endpoint = EndpointId {
         namespace: component.namespace().name(),
         component: DRAM_GUARD_COMPONENT.to_string(),
         name: DRAM_GUARD_ENDPOINT.to_string(),
     };
+    let inventory = guard_inventory(partition);
     tokio::spawn(async move {
-        let inventory = guard_inventory();
         loop {
             match EventSubscriber::for_endpoint_id(
                 &drt,
