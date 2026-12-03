@@ -33,21 +33,22 @@ worker_selection:
           min_additional_blocks: 1               # as kv_fetch
           max_tracked_blocks: 1048576            # learned hash map bound (cleared when full)
           prefetch: true                         # this role's booked workers copy to the Guard
-          guard_fetch: true                      # this role's booked workers may fetch from it
+          fetch: true                            # best-effort kv.fetch (Guard or worker); alias guard_fetch
 ```
 
-The policy is role-agnostic: list it under each role whose booked workers should get Guard
-actions (`aggregated`, `prefill`, `decode`), choosing the actions per role.
+The policy is role-agnostic: it acts on the booked worker of whichever role lists it. In a
+P/D graph, list it on `prefill` only (see Missing, P/D).
 
 Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
 --inventory-jsonl <path> [--namespace <ns>] [--announce-seconds 10]`.
 
 ## Missing
 
-- **P/D hint delivery: pending follow-up.** The router composes hints for any role that lists
-  the policy. But the vLLM P/D decode path drops them today
-  (`components/src/dynamo/vllm/handlers.py`, decode request handling), so in a disaggregated
-  graph only the roles whose engine forwards hints act on them.
+- **P/D**: list `dram_guard` on `worker_selection.prefill.hints`; the decode leg gets no hints
+  (`components/src/dynamo/vllm/handlers.py:3924`). Decode-sourced copies (generated blocks) are
+  not done and are pending Kapil. Preconditions: prefill on the KV plane, the prefill index
+  retains chains (`lib/router/scheduler/src/resolve.rs:143-150`), and prefill workers on
+  `MultiConnector[Nixl, Offloading(kvcr)]`.
 - **No eviction policy on the Guard**: the router never asks the Guard to drop anything.
   The Guard's own eviction shows up only as `removed` lines.
 - **No snapshot**: a router that subscribes late misses earlier stored hashes. Events lost

@@ -187,6 +187,27 @@ impl<'a> HintContext<'a> {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl<'a> HintContext<'a> {
+    /// A booking's context with no copy source and the given chain, for hint-policy tests.
+    pub fn for_testing(
+        request_id: &'a str,
+        worker: WorkerWithDpRank,
+        request_chain: RequestChain<'a>,
+    ) -> Self {
+        Self {
+            request_id,
+            worker,
+            isl_tokens: request_chain.sequence_hashes().len(),
+            block_size: 16,
+            session_context: None,
+            committed_kv_copy: None,
+            kv_copy_source: None,
+            request_chain,
+        }
+    }
+}
+
 /// A policy failure reported to the router. The message is included in logs and errors.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]

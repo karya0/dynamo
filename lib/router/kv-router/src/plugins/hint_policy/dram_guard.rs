@@ -17,8 +17,9 @@
 //! Without either, the policy behaves exactly like `kv_fetch`.
 //!
 //! The policy is role-agnostic: every role that lists it sends its actions to that role's booked
-//! worker. `prefetch` and `guard_fetch` choose which actions a role sends, so a disaggregated
-//! graph can, for example, copy from prefill workers and fetch on decode workers.
+//! worker. In a disaggregated graph it goes on the prefill role only, which gets both the copy to
+//! the Guard and the fetch from it; the decode leg gets no hints. `prefetch` and `fetch` turn
+//! either kind of action off for a role.
 //!
 //! The router can name a block the Guard holds only by the engine's hash, which it learns from a
 //! worker's index. A block no worker holds any more is found through the router's own sequence
@@ -193,8 +194,10 @@ struct Parameters {
     max_tracked_blocks: usize,
     /// Send `kv.prefetch` copies to the Guard from this role's booked workers.
     prefetch: bool,
-    /// Let this role's booked workers fetch from the Guard.
-    guard_fetch: bool,
+    /// Send best-effort `kv.fetch` actions, from the Guard or a worker. Committed copies are
+    /// always sent. Also accepted as `guard_fetch`.
+    #[serde(alias = "guard_fetch")]
+    fetch: bool,
 }
 
 impl Default for Parameters {
@@ -205,7 +208,7 @@ impl Default for Parameters {
             min_additional_blocks: 1,
             max_tracked_blocks: 1 << 20,
             prefetch: true,
-            guard_fetch: true,
+            fetch: true,
         }
     }
 }
@@ -273,9 +276,9 @@ impl HintPolicy for DramGuard {
         let mut actions = Vec::with_capacity(2);
         if let Some(copy) = committed {
             actions.push(kvcr_fetch(context, copy)?);
-        } else if let (true, Some(endpoint), Some(block_hashes)) =
-            (self.parameters.guard_fetch, &endpoint, plan.guard_fetch)
-        {
+        } else if !self.parameters.fetch {
+            // No best-effort fetch from this role, from the Guard or a worker.
+        } else if let (Some(endpoint), Some(block_hashes)) = (&endpoint, plan.guard_fetch) {
             actions.push(fetch_action(KvSourceLocationsPayload {
                 source_control_endpoint: endpoint.clone(),
                 block_hashes,
@@ -322,6 +325,7 @@ pub(crate) fn register(registry: &mut RouterPluginRegistry) -> Result<(), HintPo
 mod tests {
     use super::*;
     use dynamo_kv_hints::KvHint;
+    use dynamo_router_protocol::worker::WorkerWithDpRank;
 
     fn hashes(range: std::ops::Range<u64>) -> Vec<ExternalSequenceBlockHash> {
         range.map(ExternalSequenceBlockHash).collect()
@@ -409,6 +413,59 @@ mod tests {
         assert_eq!(guard_fetch(3), None);
         // Nothing the booked worker holds is resent.
         assert!(plan(&policy.inventory.state.read(), &chain, 0, 64).prefetch.is_empty());
+    }
+
+    /// A prefill booking (the role P/D lists the policy on) gets the fetch from the Guard and
+    /// the copy of its own prefix to the Guard; `fetch: false` drops the fetch.
+    #[test]
+    fn a_booking_gets_the_guard_fetch_and_the_prefetch() {
+        let policy = |fetch| DramGuard {
+            parameters: Parameters {
+                guard_endpoint: Some("tcp://guard:23280".to_string()),
+                fetch,
+                ..Parameters::default()
+            },
+            inventory: Arc::new(GuardInventory::default()),
+        };
+        let sequence: Vec<SequenceHash> = (1000..1006).collect();
+        let engine = hashes(100..106);
+        // The Guard holds blocks 3..6, known from an earlier chain; the booked prefill worker
+        // holds blocks 0..3 and nobody else holds more.
+        let chain = RequestChain::new(&sequence, &engine[..3], 3);
+        let actions = |policy: &DramGuard| {
+            policy.learn(&RequestChain::new(&sequence, &engine, 0));
+            policy.inventory.apply_keys(&keys(103..106), &[]);
+            let context =
+                HintContext::for_testing("request-1", WorkerWithDpRank::new(7, 0), chain);
+            policy
+                .build_hints(&context)
+                .unwrap()
+                .into_iter()
+                .map(|action| (action.action_type, serde_json::json!(action.payload)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            actions(&policy(true)),
+            [
+                (
+                    "kv.fetch".to_string(),
+                    serde_json::json!({
+                        "source_control_endpoint": "tcp://guard:23280",
+                        "block_hashes": [100, 101, 102, 103, 104, 105],
+                    })
+                ),
+                (
+                    "kv.prefetch".to_string(),
+                    serde_json::json!({
+                        "destination_control_endpoint": "tcp://guard:23280",
+                        "block_hashes": [100, 101, 102],
+                    })
+                ),
+            ]
+        );
+        let without_fetch = actions(&policy(false));
+        assert_eq!(without_fetch.len(), 1);
+        assert_eq!(without_fetch[0].0, "kv.prefetch");
     }
 
     #[test]
