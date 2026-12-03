@@ -16,8 +16,8 @@ Guard with the least code. These pieces are known to be missing or crude.
   prefix, with the booked worker's prefix.
 - The registrar (`components/src/dynamo/dram_guard/registrar.py`) tails the Guard's
   inventory JSONL. It publishes hash deltas and the Guard's endpoint.
-- `dynamo-router-host` subscribes when a role lists `dram_guard` and feeds a process-wide
-  `GuardInventory`.
+- `dynamo-router-host` subscribes when a role lists `dram_guard` and feeds the `GuardInventory`
+  of the router's routing partition (model name + routing group).
 
 Config:
 
@@ -91,6 +91,8 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
 - **Policy name**: the router host starts the subscriber only when the hint entry is named
   `dram_guard` (the default name).
 - **Multiple routers**: each `KvRouter` with the policy starts its own subscriber into its
-  partition's inventory. That is harmless (the updates are idempotent) but redundant.
+  partition's inventory. Within one namespace the updates are idempotent, so that is redundant. Subscribers in
+  different namespaces can announce different Guard endpoints into one partition (the
+  accepted PoC limit; see Namespace scoping).
 - **No metrics**, and no end-to-end test. Unit tests cover the plan, the wire shape and the
   registrar parsing only.

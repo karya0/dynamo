@@ -11,7 +11,7 @@
 //! of the router's own routing partition.
 //! Events lost while it reconnects are not replayed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -32,16 +32,24 @@ pub const DRAM_GUARD_ENDPOINT: &str = "inventory";
 
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
-/// Record the first namespace that feeds `partition`; return it when `namespace` differs.
+/// Record the first namespace that feeds `partition`; return it the first time a different
+/// `namespace` joins that partition (once per partition and namespace pair, not on restarts).
 /// The inventory is keyed by partition, not namespace (docs/dram-guard-poc-MISSING.md).
 fn other_namespace(partition: RoutingPartitionRef<'_>, namespace: &str) -> Option<String> {
-    static FEEDS: OnceLock<parking_lot::Mutex<HashMap<RoutingPartitionId, String>>> =
-        OnceLock::new();
+    #[derive(Default)]
+    struct Feeds {
+        first: HashMap<RoutingPartitionId, String>,
+        warned: HashSet<(RoutingPartitionId, String)>,
+    }
+    static FEEDS: OnceLock<parking_lot::Mutex<Feeds>> = OnceLock::new();
     let mut feeds = FEEDS.get_or_init(Default::default).lock();
+    let partition = partition.into_owned();
     let first = feeds
-        .entry(partition.into_owned())
-        .or_insert_with(|| namespace.to_string());
-    (first != namespace).then(|| first.clone())
+        .first
+        .entry(partition.clone())
+        .or_insert_with(|| namespace.to_string())
+        .clone();
+    (first != namespace && feeds.warned.insert((partition, namespace.to_string()))).then_some(first)
 }
 
 /// Subscribe to the registrar in `component`'s namespace until `cancel` fires.
@@ -116,6 +124,8 @@ mod tests {
         assert_eq!(other_namespace(a, "ns"), None);
         assert_eq!(other_namespace(a, "ns"), None);
         assert_eq!(other_namespace(a, "ns-2"), Some("ns".to_string()));
+        assert_eq!(other_namespace(a, "ns-2"), None);
+        assert_eq!(other_namespace(a, "ns-3"), Some("ns".to_string()));
         let b = RoutingPartitionRef::new("model-b", "default");
         assert_eq!(other_namespace(b, "ns-2"), None);
     }
