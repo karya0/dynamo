@@ -32,15 +32,22 @@ worker_selection:
           max_blocks: 64                         # per-booking kv.prefetch cap
           min_additional_blocks: 1               # as kv_fetch
           max_tracked_blocks: 1048576            # learned hash map bound (cleared when full)
+          prefetch: true                         # this role's booked workers copy to the Guard
+          guard_fetch: true                      # this role's booked workers may fetch from it
 ```
+
+The policy is role-agnostic: list it under each role whose booked workers should get Guard
+actions (`aggregated`, `prefill`, `decode`), choosing the actions per role.
 
 Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
 --inventory-jsonl <path> [--namespace <ns>] [--announce-seconds 10]`.
 
 ## Missing
 
-- **P/D**: only aggregated workers get hints. A disaggregated decode worker gets none.
-  Prefill roles run the policy only if their role lists it.
+- **P/D hint delivery: pending follow-up.** The router composes hints for any role that lists
+  the policy. But the vLLM P/D decode path drops them today
+  (`components/src/dynamo/vllm/handlers.py`, decode request handling), so in a disaggregated
+  graph only the roles whose engine forwards hints act on them.
 - **No eviction policy on the Guard**: the router never asks the Guard to drop anything.
   The Guard's own eviction shows up only as `removed` lines.
 - **No snapshot**: a router that subscribes late misses earlier stored hashes. Events lost

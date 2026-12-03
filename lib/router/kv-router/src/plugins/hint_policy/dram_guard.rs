@@ -16,6 +16,10 @@
 //! Guard's address from those events, or from `guard_endpoint` until the first one arrives.
 //! Without either, the policy behaves exactly like `kv_fetch`.
 //!
+//! The policy is role-agnostic: every role that lists it sends its actions to that role's booked
+//! worker. `prefetch` and `guard_fetch` choose which actions a role sends, so a disaggregated
+//! graph can, for example, copy from prefill workers and fetch on decode workers.
+//!
 //! The router can name a block the Guard holds only by the engine's hash, which it learns from a
 //! worker's index. A block no worker holds any more is found through the router's own sequence
 //! hash, mapped to the engine hash the last time a booking's chain contained it.
@@ -187,6 +191,10 @@ struct Parameters {
     min_additional_blocks: usize,
     /// Bound on learned router-to-engine hash pairs; the map is cleared when it would pass it.
     max_tracked_blocks: usize,
+    /// Send `kv.prefetch` copies to the Guard from this role's booked workers.
+    prefetch: bool,
+    /// Let this role's booked workers fetch from the Guard.
+    guard_fetch: bool,
 }
 
 impl Default for Parameters {
@@ -196,6 +204,8 @@ impl Default for Parameters {
             max_blocks: 64,
             min_additional_blocks: 1,
             max_tracked_blocks: 1 << 20,
+            prefetch: true,
+            guard_fetch: true,
         }
     }
 }
@@ -263,7 +273,9 @@ impl HintPolicy for DramGuard {
         let mut actions = Vec::with_capacity(2);
         if let Some(copy) = committed {
             actions.push(kvcr_fetch(context, copy)?);
-        } else if let (Some(endpoint), Some(block_hashes)) = (&endpoint, plan.guard_fetch) {
+        } else if let (true, Some(endpoint), Some(block_hashes)) =
+            (self.parameters.guard_fetch, &endpoint, plan.guard_fetch)
+        {
             actions.push(fetch_action(KvSourceLocationsPayload {
                 source_control_endpoint: endpoint.clone(),
                 block_hashes,
@@ -272,7 +284,7 @@ impl HintPolicy for DramGuard {
             actions.extend(kvcr_fetch(context, source).ok());
         }
         if let Some(endpoint) = &endpoint {
-            if !plan.prefetch.is_empty() {
+            if self.parameters.prefetch && !plan.prefetch.is_empty() {
                 actions.push(prefetch_action(endpoint, &plan.prefetch));
             }
             self.learn(&chain);
