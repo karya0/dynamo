@@ -86,7 +86,11 @@ struct GuardState {
 
 impl GuardState {
     /// The engine hash of request block `position`: from the retained chain, else learned.
-    fn engine_hash(&self, chain: &RequestChain<'_>, position: usize) -> Option<ExternalSequenceBlockHash> {
+    fn engine_hash(
+        &self,
+        chain: &RequestChain<'_>,
+        position: usize,
+    ) -> Option<ExternalSequenceBlockHash> {
         chain.kv_block_hashes().get(position).copied().or_else(|| {
             chain
                 .sequence_hashes()
@@ -226,7 +230,10 @@ impl DramGuard {
             .iter()
             .zip(chain.kv_block_hashes())
             .map(|(&sequence, &engine)| (sequence, engine));
-        let count = chain.sequence_hashes().len().min(chain.kv_block_hashes().len());
+        let count = chain
+            .sequence_hashes()
+            .len()
+            .min(chain.kv_block_hashes().len());
         if count == 0 {
             return;
         }
@@ -266,10 +273,16 @@ impl HintPolicy for DramGuard {
                 .endpoint
                 .clone()
                 .or_else(|| self.parameters.guard_endpoint.clone());
-            let plan = endpoint
-                .is_some()
-                .then(|| plan(&state, &chain, worker_source_end, self.parameters.max_blocks))
-                .unwrap_or_default();
+            let plan = if endpoint.is_some() {
+                plan(
+                    &state,
+                    &chain,
+                    worker_source_end,
+                    self.parameters.max_blocks,
+                )
+            } else {
+                GuardPlan::default()
+            };
             (endpoint, plan)
         };
 
@@ -400,7 +413,13 @@ mod tests {
         // Now workers retain only 2 blocks, and the booked worker holds 1.
         let chain = RequestChain::new(&sequence, &engine[..2], 1);
         let guard_fetch = |worker_source_end| {
-            plan(&policy.inventory.state.read(), &chain, worker_source_end, 64).guard_fetch
+            plan(
+                &policy.inventory.state.read(),
+                &chain,
+                worker_source_end,
+                64,
+            )
+            .guard_fetch
         };
         assert_eq!(guard_fetch(0), Some(engine.clone()));
         assert_eq!(guard_fetch(5), Some(engine.clone()));
@@ -412,7 +431,11 @@ mod tests {
         assert_eq!(guard_fetch(0), Some(hashes(100..103)));
         assert_eq!(guard_fetch(3), None);
         // Nothing the booked worker holds is resent.
-        assert!(plan(&policy.inventory.state.read(), &chain, 0, 64).prefetch.is_empty());
+        assert!(
+            plan(&policy.inventory.state.read(), &chain, 0, 64)
+                .prefetch
+                .is_empty()
+        );
     }
 
     /// A prefill booking (the role P/D lists the policy on) gets the fetch from the Guard and
@@ -435,8 +458,7 @@ mod tests {
         let actions = |policy: &DramGuard| {
             policy.learn(&RequestChain::new(&sequence, &engine, 0));
             policy.inventory.apply_keys(&keys(103..106), &[]);
-            let context =
-                HintContext::for_testing("request-1", WorkerWithDpRank::new(7, 0), chain);
+            let context = HintContext::for_testing("request-1", WorkerWithDpRank::new(7, 0), chain);
             policy
                 .build_hints(&context)
                 .unwrap()
@@ -501,6 +523,9 @@ mod tests {
         policy.learn(&RequestChain::new(&sequence, &engine, 0));
         let state = policy.inventory.state.read();
         assert_eq!(state.engine_hash.len(), 3);
-        assert_eq!(state.engine_hash.get(&3), Some(&ExternalSequenceBlockHash(13)));
+        assert_eq!(
+            state.engine_hash.get(&3),
+            Some(&ExternalSequenceBlockHash(13))
+        );
     }
 }

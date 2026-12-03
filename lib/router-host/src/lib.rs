@@ -62,8 +62,8 @@ use dynamo_worker_selection::host::SelectionConfig;
 
 pub use dynamo_scheduler::host::OverlapScoresResponse;
 
-pub(crate) mod embedded;
 mod dram_guard;
+pub(crate) mod embedded;
 pub mod encoder_router;
 mod managed;
 pub mod metrics;
