@@ -58,12 +58,27 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   would be cleaner.
 - **No discovery registration**: the Guard is not a cache owner (no R2). The indexer and
   selection give no credit for Guard-held blocks, so worker choice ignores the Guard.
+- **Namespace scoping**: the inventory (endpoint, holdings, learned hashes) is keyed by
+  routing partition (model name + routing group), not namespace; a hint-policy constructor
+  receives no namespace. A frontend that routes one model name in two Dynamo namespaces (a
+  worker rollout, or a global or prefix frontend) feeds both registrars into one inventory, so
+  one namespace's workers can be told to copy to or fetch from the other's Guard. The router
+  host logs one error. Supported: one worker generation per model per frontend; do not roll
+  workers while it runs.
+- **Registrar namespace**: the router host subscribes in the workers' namespace, which carries
+  `DYN_NAMESPACE_WORKER_SUFFIX` on an operator DGD. The registrar applies the same suffix
+  (`get_worker_namespace`); the Guard component must run with the same suffix (as a worker
+  component type) and this is unverified until the server dry run.
+- **Chain-only policies**: a role gets the request chain only when it also retains KV transfer
+  chains: one of its policies reads `WorkerInputs::KV_COPY` or the role commits copies, a
+  worker advertises `router_hint`, and the index retains chains. A chain-only policy gets an
+  empty chain.
 - **Guard identity**: the policy assumes one Guard per namespace. Its endpoint is static
   config, or the registrar's last announcement.
 - **Hash mapping**: the router can name a Guard block that no worker still holds only through
   a router-hash to engine-hash map. That map is learned from earlier bookings' retained
-  chains. It is cleared, not LRU-evicted, at `max_tracked_blocks`. It is process-wide, under
-  one `RwLock` that is written on every booking.
+  chains. It is cleared, not LRU-evicted, at `max_tracked_blocks`. It is per routing partition,
+  under one `RwLock` that is written on every booking.
 - **Replayed reservations** (`reservations.rs`) carry no sequence hashes. Their chain is the
   committed copy's only.
 - **Late prefetch**: blocks reach the Guard only after a later booking on the worker that
@@ -75,7 +90,7 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   worker source, so blocks a worker holds and the Guard lacks are not fetched in that request.
 - **Policy name**: the router host starts the subscriber only when the hint entry is named
   `dram_guard` (the default name).
-- **Multiple routers**: each `KvRouter` with the policy starts its own subscriber into the
-  same inventory. That is harmless (the updates are idempotent) but redundant.
+- **Multiple routers**: each `KvRouter` with the policy starts its own subscriber into its
+  partition's inventory. That is harmless (the updates are idempotent) but redundant.
 - **No metrics**, and no end-to-end test. Unit tests cover the plan, the wire shape and the
   registrar parsing only.

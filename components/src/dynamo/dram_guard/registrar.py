@@ -117,10 +117,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--inventory-jsonl", required=True, help="The Guard's inventory JSONL path"
     )
     parser.add_argument(
-        "--namespace", default=os.environ.get("DYN_NAMESPACE", "dynamo")
+        "--namespace",
+        default=None,
+        help="Defaults to DYN_NAMESPACE; DYN_NAMESPACE_WORKER_SUFFIX is appended, as workers do",
     )
     parser.add_argument("--announce-seconds", type=float, default=10.0)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    from dynamo.common.utils.namespace import get_worker_namespace  # needs the bindings
+
+    # The router host subscribes in the workers' namespace, which carries the worker suffix.
+    args.namespace = get_worker_namespace(args.namespace)
+    return args
 
 
 def main() -> None:

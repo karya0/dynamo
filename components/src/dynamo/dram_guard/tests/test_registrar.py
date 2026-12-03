@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from dynamo.dram_guard.registrar import Registrar, parse_line
+from dynamo.dram_guard.registrar import Registrar, parse_args, parse_line
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -54,3 +54,13 @@ def test_registrar_announces_and_forwards_one_delta():
     ]
     assert registrar.forward([_line(None)]) == 0
     assert len(publisher.deltas) == 2
+
+
+def test_namespace_follows_the_worker_namespace(monkeypatch):
+    argv = ["--guard-endpoint", "tcp://g:1", "--inventory-jsonl", "/x"]
+    monkeypatch.setenv("DYN_NAMESPACE", "ns")
+    monkeypatch.setenv("DYN_NAMESPACE_WORKER_SUFFIX", "abc")
+    assert parse_args(argv).namespace == "ns-abc"
+    assert parse_args(argv + ["--namespace", "other"]).namespace == "other-abc"
+    monkeypatch.delenv("DYN_NAMESPACE_WORKER_SUFFIX")
+    assert parse_args(argv).namespace == "ns"

@@ -166,6 +166,7 @@ fn plan(
     chain: &RequestChain<'_>,
     worker_source_end: usize,
     max_blocks: usize,
+    min_additional_blocks: usize,
 ) -> GuardPlan {
     let local = chain.local_prefix_blocks();
     let prefetch = chain.kv_block_hashes()[..local]
@@ -182,7 +183,7 @@ fn plan(
     {
         guard_end += 1;
     }
-    let guard_fetch = (guard_end > local.max(worker_source_end))
+    let guard_fetch = (guard_end >= local + min_additional_blocks && guard_end > worker_source_end)
         .then(|| {
             (0..guard_end)
                 .map(|position| state.engine_hash(chain, position))
@@ -294,6 +295,7 @@ impl HintPolicy for DramGuard {
                     &chain,
                     worker_source_end,
                     self.parameters.max_blocks,
+                    self.parameters.min_additional_blocks,
                 )
             } else {
                 GuardPlan::default()
@@ -414,7 +416,7 @@ mod tests {
         let chain = RequestChain::new(&[], &chain_hashes, 8);
         let state = inventory.state.read();
 
-        let plan = plan(&state, &chain, 0, 64);
+        let plan = plan(&state, &chain, 0, 64, 1);
         assert_eq!(plan.prefetch, hashes(102..108));
         assert_eq!(plan.guard_fetch, None);
         // The cap keeps the root-most blocks.
@@ -427,7 +429,7 @@ mod tests {
         chain: &RequestChain<'_>,
         max_blocks: usize,
     ) -> Vec<ExternalSequenceBlockHash> {
-        plan(state, chain, 0, max_blocks).prefetch
+        plan(state, chain, 0, max_blocks, 1).prefetch
     }
 
     #[test]
@@ -450,6 +452,7 @@ mod tests {
                 &chain,
                 worker_source_end,
                 64,
+                1,
             )
             .guard_fetch
         };
@@ -458,13 +461,18 @@ mod tests {
         // A worker source as long as the Guard's run wins.
         assert_eq!(guard_fetch(6), None);
 
+        // `min_additional_blocks` counts the Guard's blocks past the booked worker's prefix (5).
+        let with_min = |min| plan(&policy.inventory.state.read(), &chain, 0, 64, min).guard_fetch;
+        assert_eq!(with_min(5), Some(engine.clone()));
+        assert_eq!(with_min(6), None);
+
         // A hole in the Guard ends its run.
         policy.inventory.apply_keys(&[], &keys(103..104));
         assert_eq!(guard_fetch(0), Some(hashes(100..103)));
         assert_eq!(guard_fetch(3), None);
         // Nothing the booked worker holds is resent.
         assert!(
-            plan(&policy.inventory.state.read(), &chain, 0, 64)
+            plan(&policy.inventory.state.read(), &chain, 0, 64, 1)
                 .prefetch
                 .is_empty()
         );

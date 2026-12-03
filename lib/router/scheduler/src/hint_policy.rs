@@ -59,7 +59,10 @@ pub trait HintPolicy: Send + Sync + 'static {
 
     /// Whether this policy reads [`HintContext::request_chain`]. The router derives and passes
     /// the chain only when some policy of the role says so, because deriving it costs a hash
-    /// pass per booking.
+    /// pass per booking. A role gets the chain only when it also retains KV transfer chains: one
+    /// of its policies reads [`WorkerInputs::KV_COPY`] or the role commits copies, a worker
+    /// advertises `router_hint`, and the index retains chains. A chain-only policy gets an
+    /// empty chain.
     fn reads_request_chain(&self) -> bool {
         false
     }

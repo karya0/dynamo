@@ -11,10 +11,12 @@
 //! of the router's own routing partition.
 //! Events lost while it reconnects are not replayed.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use dynamo_kv_router::plugins::experimental::dram_guard::guard_inventory;
-use dynamo_router_protocol::identity::RoutingPartitionRef;
+use dynamo_router_protocol::identity::{RoutingPartitionId, RoutingPartitionRef};
 use dynamo_runtime::CancellationToken;
 use dynamo_runtime::component::Component;
 use dynamo_runtime::protocols::EndpointId;
@@ -30,6 +32,18 @@ pub const DRAM_GUARD_ENDPOINT: &str = "inventory";
 
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Record the first namespace that feeds `partition`; return it when `namespace` differs.
+/// The inventory is keyed by partition, not namespace (docs/dram-guard-poc-MISSING.md).
+fn other_namespace(partition: RoutingPartitionRef<'_>, namespace: &str) -> Option<String> {
+    static FEEDS: OnceLock<parking_lot::Mutex<HashMap<RoutingPartitionId, String>>> =
+        OnceLock::new();
+    let mut feeds = FEEDS.get_or_init(Default::default).lock();
+    let first = feeds
+        .entry(partition.into_owned())
+        .or_insert_with(|| namespace.to_string());
+    (first != namespace).then(|| first.clone())
+}
+
 /// Subscribe to the registrar in `component`'s namespace until `cancel` fires.
 pub(crate) fn start_subscriber(
     component: &Component,
@@ -42,6 +56,16 @@ pub(crate) fn start_subscriber(
         component: DRAM_GUARD_COMPONENT.to_string(),
         name: DRAM_GUARD_ENDPOINT.to_string(),
     };
+    if let Some(first) = other_namespace(partition, &endpoint.namespace) {
+        tracing::error!(
+            model = partition.model_name,
+            routing_group = partition.routing_group,
+            first_namespace = %first,
+            namespace = %endpoint.namespace,
+            "Two namespaces feed one DRAM Guard inventory; their workers may be sent to each \
+             other's Guard (PoC limit: one worker generation per model per frontend)"
+        );
+    }
     let inventory = guard_inventory(partition);
     tokio::spawn(async move {
         loop {
@@ -80,4 +104,19 @@ pub(crate) fn start_subscriber(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_namespace_for_one_partition_is_reported() {
+        let a = RoutingPartitionRef::new("model-a", "default");
+        assert_eq!(other_namespace(a, "ns"), None);
+        assert_eq!(other_namespace(a, "ns"), None);
+        assert_eq!(other_namespace(a, "ns-2"), Some("ns".to_string()));
+        let b = RoutingPartitionRef::new("model-b", "default");
+        assert_eq!(other_namespace(b, "ns-2"), None);
+    }
 }
