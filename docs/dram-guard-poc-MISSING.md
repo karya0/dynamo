@@ -1,0 +1,73 @@
+# DRAM Guard router PoC: what is missing
+
+Proof of concept on `wip/dram-guard-router-poc`. It wires the router to a GPU-less KVCR
+Guard with the least code. These pieces are known to be missing or crude.
+
+## What the PoC does
+
+- The `dram_guard` hint policy (`lib/router/kv-router/src/plugins/hint_policy/dram_guard.rs`)
+  replaces `kv_fetch` in a role's `hints`. On each booking on a `router_hint` worker it:
+  - sends `kv_fetch`'s fetch, or a `kv.fetch` from the Guard when the Guard's run past the
+    booked worker's prefix is longer than any worker source's;
+  - adds a `kv.prefetch` (copy) to the Guard for up to `max_blocks` of the booked worker's
+    blocks that the Guard is not known to hold.
+- `HintContext::request_chain()` (scheduler) shows two chains. The first is the router's
+  sequence hashes for the whole prompt. The second is the engine hashes of the retained
+  prefix, with the booked worker's prefix.
+- The registrar (`components/src/dynamo/dram_guard/registrar.py`) tails the Guard's
+  inventory JSONL. It publishes hash deltas and the Guard's endpoint.
+- `dynamo-router-host` subscribes when a role lists `dram_guard` and feeds a process-wide
+  `GuardInventory`.
+
+Config:
+
+```yaml
+worker_selection:
+  aggregated:
+    type: kvcr            # or any policy
+    hints:
+      - type: dram_guard
+        parameters:
+          guard_endpoint: tcp://<guard>:<port>   # fallback until the registrar announces
+          max_blocks: 64                         # per-booking kv.prefetch cap
+          min_additional_blocks: 1               # as kv_fetch
+          max_tracked_blocks: 1048576            # learned hash map bound (cleared when full)
+```
+
+Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
+--inventory-jsonl <path> [--namespace <ns>] [--announce-seconds 10]`.
+
+## Missing
+
+- **P/D**: only aggregated workers get hints. A disaggregated decode worker gets none.
+  Prefill roles run the policy only if their role lists it.
+- **No eviction policy on the Guard**: the router never asks the Guard to drop anything.
+  The Guard's own eviction shows up only as `removed` lines.
+- **No snapshot**: a router that subscribes late misses earlier stored hashes. Events lost
+  while it reconnects are also lost. The endpoint is re-announced, the hashes are not.
+- **Transport reuse**: the registrar reuses the multimodal embedding cache delta event
+  (`MULTIMODAL_EMBEDDING_CACHE_SUBJECT`) with string keys. A dedicated event type and pyclass
+  would be cleaner.
+- **No discovery registration**: the Guard is not a cache owner (no R2). The indexer and
+  selection give no credit for Guard-held blocks, so worker choice ignores the Guard.
+- **Guard identity**: the policy assumes one Guard per namespace. Its endpoint is static
+  config, or the registrar's last announcement.
+- **Hash mapping**: the router can name a Guard block that no worker still holds only through
+  a router-hash to engine-hash map. That map is learned from earlier bookings' retained
+  chains. It is cleared, not LRU-evicted, at `max_tracked_blocks`. It is process-wide, under
+  one `RwLock` that is written on every booking.
+- **Replayed reservations** (`reservations.rs`) carry no sequence hashes. Their chain is the
+  committed copy's only.
+- **Late prefetch**: blocks reach the Guard only after a later booking on the worker that
+  holds them. A session's last turn is copied on its next visit or never. The worker's KVCR
+  copies only what is in its DRAM when the hint arrives and fails the rest.
+- **Repeated prefetch**: there is no "sent" set. Until the Guard reports a block, every
+  booking re-sends it, up to the cap.
+- **Two fetch sources**: never sent. The Guard wins only when it alone extends past every
+  worker source, so blocks a worker holds and the Guard lacks are not fetched in that request.
+- **Policy name**: the router host starts the subscriber only when the hint entry is named
+  `dram_guard` (the default name).
+- **Multiple routers**: each `KvRouter` with the policy starts its own subscriber into the
+  same inventory. That is harmless (the updates are idempotent) but redundant.
+- **No metrics**, and no end-to-end test. Unit tests cover the plan, the wire shape and the
+  registrar parsing only.

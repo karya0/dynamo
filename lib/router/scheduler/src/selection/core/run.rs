@@ -442,6 +442,12 @@ impl SelectionCore {
         // the frontend's `Lease` path discards them.
         let booked_sequence_hashes =
             matches!(admission, SelectionAdmission::Book { .. }).then(|| sequence_hashes.clone());
+        // Hint policies that read the copy source also read the request chain.
+        let hint_sequence_hashes = if book && retain_kv_transfer_chain {
+            sequence_hashes.clone()
+        } else {
+            Vec::new()
+        };
         let returned_routing_hashes = return_routing_hashes.then(|| block_hashes.clone());
         let schedule_request = ScheduleRequest {
             mode,
@@ -533,6 +539,7 @@ impl SelectionCore {
                     session_context: hint_session_context.as_ref(),
                     kv_copy_source: response.kv_copy_source,
                     kv_transfer_candidates: response.kv_transfer_candidates.as_ref(),
+                    sequence_hashes: &hint_sequence_hashes,
                 },
             )?
         } else {
