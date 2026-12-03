@@ -32,6 +32,7 @@ use std::sync::{Arc, OnceLock};
 
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hints::KvSourceLocationsPayload;
+use dynamo_router_protocol::WorkerType;
 use dynamo_router_protocol::identity::{RoutingPartitionId, RoutingPartitionRef};
 use dynamo_scheduler::RequestChain;
 use dynamo_tokens::SequenceHash;
@@ -234,6 +235,8 @@ impl Default for Parameters {
 }
 
 struct DramGuard {
+    /// The role that lists this policy, for the booking log.
+    role: WorkerType,
     parameters: Parameters,
     inventory: Arc<GuardInventory>,
 }
@@ -312,6 +315,19 @@ impl HintPolicy for DramGuard {
             };
             (endpoint, plan)
         };
+        // One line per booking. The P/D smoke reads it to check that a prefill booking's chain
+        // has both halves: the router's sequence hashes and the engine's retained block hashes.
+        tracing::info!(
+            target: "dram_guard",
+            request_id = context.request_id(),
+            role = self.role.as_str(),
+            prefetch_only = self.parameters.prefetch_only,
+            sequence_blocks = chain.sequence_hashes().len(),
+            kv_blocks = chain.kv_block_hashes().len(),
+            local_prefix_blocks = chain.local_prefix_blocks(),
+            guard_endpoint = endpoint.as_deref().unwrap_or(""),
+            "dram_guard booking"
+        );
 
         let mut actions = Vec::with_capacity(2);
         if let Some(copy) = committed {
@@ -355,8 +371,9 @@ pub(crate) fn register(registry: &mut RouterPluginRegistry) -> Result<(), HintPo
                     "guard_endpoint must not be empty",
                 ));
             }
-            Ok(HintPolicyConstructor::new(move |_, _, partition| {
+            Ok(HintPolicyConstructor::new(move |_, role, partition| {
                 Arc::new(DramGuard {
+                    role,
                     parameters: parameters.clone(),
                     inventory: guard_inventory(partition),
                 })
@@ -448,6 +465,7 @@ mod tests {
     #[test]
     fn fetches_from_the_guard_only_past_every_worker_source() {
         let policy = DramGuard {
+            role: WorkerType::Prefill,
             parameters: Parameters::default(),
             inventory: Arc::new(GuardInventory::default()),
         };
@@ -496,6 +514,7 @@ mod tests {
     #[test]
     fn a_booking_gets_the_guard_fetch_and_the_prefetch() {
         let policy = |fetch| DramGuard {
+            role: WorkerType::Prefill,
             parameters: Parameters {
                 guard_endpoint: Some("tcp://guard:23280".to_string()),
                 fetch,
@@ -548,6 +567,7 @@ mod tests {
     #[test]
     fn a_prefetch_only_booking_gets_only_the_prefetch() {
         let policy = DramGuard {
+            role: WorkerType::Decode,
             parameters: Parameters {
                 guard_endpoint: Some("tcp://guard:23280".to_string()),
                 prefetch_only: true,
@@ -603,6 +623,7 @@ mod tests {
     #[test]
     fn learned_hashes_are_bounded() {
         let policy = DramGuard {
+            role: WorkerType::Prefill,
             parameters: Parameters {
                 max_tracked_blocks: 4,
                 ..Parameters::default()
