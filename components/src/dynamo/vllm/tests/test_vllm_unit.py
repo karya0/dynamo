@@ -1752,6 +1752,41 @@ def test_build_vllm_kv_hints_constructs_envelope():
     assert envelope.actions[0].payload == source_locations_payload
 
 
+def test_build_vllm_kv_hints_decode_leg_keeps_only_prefetch():
+    from dynamo.vllm.handlers import (
+        DECODE_KV_HINT_ACTION_TYPES,
+        _build_vllm_kv_hints,
+    )
+
+    fetch = {
+        "action_id": "a1",
+        "action_type": "kv.fetch",
+        "action_version": "1.0",
+        "payload": {"source_control_endpoint": "tcp://w:1", "block_hashes": [1]},
+    }
+    prefetch = {
+        "action_id": "a2",
+        "action_type": "kv.prefetch",
+        "action_version": "1.0",
+        "payload": {"destination_control_endpoint": "tcp://g:2", "block_hashes": [1]},
+    }
+
+    def kv_hint(*actions):
+        return {
+            "kv_hint": {
+                "protocol_version": "0.1",
+                "message_id": "m",
+                "actions": list(actions),
+            }
+        }
+
+    envelope = _build_vllm_kv_hints(
+        kv_hint(fetch, prefetch), DECODE_KV_HINT_ACTION_TYPES
+    )
+    assert [action.action_type for action in envelope.actions] == ["kv.prefetch"]
+    assert _build_vllm_kv_hints(kv_hint(fetch), DECODE_KV_HINT_ACTION_TYPES) is None
+
+
 def test_update_kv_transfer_params_copies_extra_args_before_mutating():
     from dynamo.vllm.handlers import _update_kv_transfer_params
 

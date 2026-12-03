@@ -15,7 +15,7 @@ import tempfile
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Container, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, nullcontext
 from typing import (
@@ -839,8 +839,18 @@ def _update_kv_transfer_params(
     sampling_params.extra_args = extra_args
 
 
-def _build_vllm_kv_hints(request: Mapping[str, Any]) -> KvHintsEnvelope | None:
-    """Convert Dynamo's typed KV hint message to vLLM's envelope type."""
+# Hint actions a P/D decode leg applies: copies to the DRAM Guard. A kv.fetch
+# there would compete with the NIXL load from prefill.
+DECODE_KV_HINT_ACTION_TYPES = frozenset({"kv.prefetch"})
+
+
+def _build_vllm_kv_hints(
+    request: Mapping[str, Any], action_types: Container[str] | None = None
+) -> KvHintsEnvelope | None:
+    """Convert Dynamo's typed KV hint message to vLLM's envelope type.
+
+    With ``action_types``, keep only those actions, and return None when none remain.
+    """
     raw_envelope = request.get("kv_hint")
     if raw_envelope is None:
         return None
@@ -854,6 +864,11 @@ def _build_vllm_kv_hints(request: Mapping[str, Any]) -> KvHintsEnvelope | None:
     for raw_action in raw_actions:
         if not isinstance(raw_action, Mapping):
             raise ValueError("each kv_hint action must be an object")
+        if (
+            action_types is not None
+            and raw_action.get("action_type") not in action_types
+        ):
+            continue
         payload = raw_action.get("payload")
         if not isinstance(payload, Mapping):
             raise ValueError("kv_hint action payload must be an object")
@@ -866,6 +881,8 @@ def _build_vllm_kv_hints(request: Mapping[str, Any]) -> KvHintsEnvelope | None:
             )
         )
 
+    if action_types is not None and not actions:
+        return None
     envelope = KvHintsEnvelope(
         protocol_version=str(raw_envelope["protocol_version"]),
         message_id=str(raw_envelope["message_id"]),
@@ -3920,8 +3937,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         trace_headers = context.trace_headers()
         reasoning_ended, reasoning_parser_kwargs = _request_reasoning_metadata(request)
         session_id = session_id_from_request(request)
-        # For P/D, apply hints only to prefill workers (kv_params is None).
-        kv_hints = _build_vllm_kv_hints(request) if kv_params is None else None
+        # A P/D decode leg (kv_params set) applies only copies to the DRAM Guard.
+        kv_hints = _build_vllm_kv_hints(
+            request,
+            None if kv_params is None else DECODE_KV_HINT_ACTION_TYPES,
+        )
 
         client_logprob_width = sampling_params.logprobs
         artifact_forced_logprobs = False

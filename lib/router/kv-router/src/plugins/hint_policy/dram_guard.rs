@@ -17,9 +17,11 @@
 //! Without either, the policy behaves exactly like `kv_fetch`.
 //!
 //! The policy is role-agnostic: every role that lists it sends its actions to that role's booked
-//! worker. In a disaggregated graph it goes on the prefill role only, which gets both the copy to
-//! the Guard and the fetch from it; the decode leg gets no hints. `prefetch` and `fetch` turn
-//! either kind of action off for a role.
+//! worker. In a disaggregated graph the prefill role gets both the copy to the Guard and the fetch
+//! from it; the decode role lists it with `prefetch_only`, so its booked worker copies the blocks
+//! it holds (earlier turns' generated blocks among them) and never fetches: the decode worker loads
+//! the prompt from prefill over NIXL. `prefetch` and `fetch` turn either kind of action off for a
+//! role.
 //!
 //! The router can name a block the Guard holds only by the engine's hash, which it learns from a
 //! worker's index. A block no worker holds any more is found through the router's own sequence
@@ -213,6 +215,8 @@ struct Parameters {
     /// always sent. Also accepted as `guard_fetch`.
     #[serde(alias = "guard_fetch")]
     fetch: bool,
+    /// Send only `kv.prefetch` and take no committed copies (the P/D decode role).
+    prefetch_only: bool,
 }
 
 impl Default for Parameters {
@@ -224,6 +228,7 @@ impl Default for Parameters {
             max_tracked_blocks: 1 << 20,
             prefetch: true,
             fetch: true,
+            prefetch_only: false,
         }
     }
 }
@@ -267,9 +272,14 @@ impl HintPolicy for DramGuard {
         true
     }
 
-    // Replaces `kv_fetch`, so it sends the selection's committed copies.
+    // Replaces `kv_fetch`, so it sends the selection's committed copies; with `prefetch_only` it
+    // takes none, and a role whose selection commits copies is rejected at config resolution.
     fn commitments(&self) -> Commitments {
-        Commitments::KV_COPY
+        if self.parameters.prefetch_only {
+            Commitments::NONE
+        } else {
+            Commitments::KV_COPY
+        }
     }
 
     fn build_hints(&self, context: &HintContext<'_>) -> Result<Vec<KvHintAction>, HintPolicyError> {
@@ -306,7 +316,7 @@ impl HintPolicy for DramGuard {
         let mut actions = Vec::with_capacity(2);
         if let Some(copy) = committed {
             actions.push(kvcr_fetch(context, copy)?);
-        } else if !self.parameters.fetch {
+        } else if !self.parameters.fetch || self.parameters.prefetch_only {
             // No best-effort fetch from this role, from the Guard or a worker.
         } else if let (Some(endpoint), Some(block_hashes)) = (&endpoint, plan.guard_fetch) {
             actions.push(fetch_action(KvSourceLocationsPayload {
@@ -336,6 +346,9 @@ pub(crate) fn register(registry: &mut RouterPluginRegistry) -> Result<(), HintPo
                 return Err(HintPolicyProviderError::new(
                     "min_additional_blocks must be at least 1",
                 ));
+            }
+            if parameters.prefetch_only && !parameters.prefetch {
+                return Err(HintPolicyProviderError::new("prefetch_only needs prefetch"));
             }
             if parameters.guard_endpoint.as_deref() == Some("") {
                 return Err(HintPolicyProviderError::new(
@@ -528,6 +541,45 @@ mod tests {
         let without_fetch = actions(&policy(false));
         assert_eq!(without_fetch.len(), 1);
         assert_eq!(without_fetch[0].0, "kv.prefetch");
+    }
+
+    /// A P/D decode booking (`prefetch_only`) copies the blocks its worker holds to the Guard,
+    /// never fetches, and takes no committed copies.
+    #[test]
+    fn a_prefetch_only_booking_gets_only_the_prefetch() {
+        let policy = DramGuard {
+            parameters: Parameters {
+                guard_endpoint: Some("tcp://guard:23280".to_string()),
+                prefetch_only: true,
+                ..Parameters::default()
+            },
+            inventory: Arc::new(GuardInventory::default()),
+        };
+        assert_eq!(policy.commitments(), Commitments::NONE);
+        let sequence: Vec<SequenceHash> = (1000..1006).collect();
+        let engine = hashes(100..106);
+        // As above: the Guard holds blocks 3..6 and could serve a fetch; the booked decode
+        // worker holds blocks 0..3.
+        policy.learn(&RequestChain::new(&sequence, &engine, 0));
+        policy.inventory.apply_keys(&keys(103..106), &[]);
+        let chain = RequestChain::new(&sequence, &engine[..3], 3);
+        let context = HintContext::for_testing("request-1", WorkerWithDpRank::new(8, 0), chain);
+        let actions = policy
+            .build_hints(&context)
+            .unwrap()
+            .into_iter()
+            .map(|action| (action.action_type, serde_json::json!(action.payload)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            [(
+                "kv.prefetch".to_string(),
+                serde_json::json!({
+                    "destination_control_endpoint": "tcp://guard:23280",
+                    "block_hashes": [100, 101, 102],
+                })
+            )]
+        );
     }
 
     #[test]

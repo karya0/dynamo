@@ -34,21 +34,31 @@ worker_selection:
           max_tracked_blocks: 1048576            # learned hash map bound (cleared when full)
           prefetch: true                         # this role's booked workers copy to the Guard
           fetch: true                            # best-effort kv.fetch (Guard or worker); alias guard_fetch
+          prefetch_only: false                   # only kv.prefetch, no committed copies (P/D decode)
 ```
 
 The policy is role-agnostic: it acts on the booked worker of whichever role lists it. In a
-P/D graph, list it on `prefill` only (see Missing, P/D).
+P/D graph, list it on `prefill` (copy and fetch) and on `decode` with `prefetch_only: true`
+(copy only; see Missing, P/D).
 
 Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
 --inventory-jsonl <path> [--namespace <ns>] [--announce-seconds 10]`.
 
 ## Missing
 
-- **P/D**: list `dram_guard` on `worker_selection.prefill.hints`; the decode leg gets no hints
-  (`components/src/dynamo/vllm/handlers.py:3924`). Decode-sourced copies (generated blocks) are
-  not done and are pending Kapil. Preconditions: prefill on the KV plane, the prefill index
-  retains chains (`lib/router/scheduler/src/resolve.rs:143-150`), and prefill workers on
-  `MultiConnector[Nixl, Offloading(kvcr)]`.
+- **P/D**: list `dram_guard` on `worker_selection.prefill.hints`, and on
+  `worker_selection.decode.hints` with `prefetch_only: true`. A decode booking then copies the
+  blocks its worker holds, earlier turns' generated blocks among them, to the Guard. The vLLM
+  decode leg (`_generate_token_mode`, `kv_params` set) applies only `kv.prefetch` actions and
+  drops any `kv.fetch` (from `dram_guard` or the default `kv_fetch`), so it never competes with
+  the NIXL load from prefill. A decode role whose selection commits copies is rejected at
+  config resolution (`prefetch_only` takes no commitments). Preconditions: prefill on the KV
+  plane, the prefill and decode indexes retain chains
+  (`lib/router/scheduler/src/resolve.rs:143-150`), prefill and decode workers on
+  `MultiConnector[Nixl, Offloading(kvcr)]` with a `router_hint` tier (`control_ports`), and
+  decode workers publishing KV events. Unverified until an e2e run: that KVCR applies a
+  `kv.prefetch` on a request that also loads its KV over NIXL, and that a decode booking's
+  chain is non-empty (read from code only).
 - **No eviction policy on the Guard**: the router never asks the Guard to drop anything.
   The Guard's own eviction shows up only as `removed` lines.
 - **No snapshot**: a router that subscribes late misses earlier stored hashes. Events lost
@@ -82,7 +92,8 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
 - **Replayed reservations** (`reservations.rs`) carry no sequence hashes. Their chain is the
   committed copy's only.
 - **Late prefetch**: blocks reach the Guard only after a later booking on the worker that
-  holds them. A session's last turn is copied on its next visit or never. The worker's KVCR
+  holds them. A turn's generated blocks are copied at that decode worker's next booking of the
+  session; a session's last turn is copied on its next visit or never. The worker's KVCR
   copies only what is in its DRAM when the hint arrives and fails the rest.
 - **Repeated prefetch**: there is no "sent" set. Until the Guard reports a block, every
   booking re-sends it, up to the cap.
