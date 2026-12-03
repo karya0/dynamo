@@ -24,6 +24,8 @@ pub(crate) struct HintPolicySlot {
     pub(crate) consumes_kv_copy: bool,
     /// Reads [`WorkerInputs::KV_COPY`]: it receives the booked worker's copy source.
     pub(crate) reads_copy_source: bool,
+    /// Reads [`HintContext::request_chain`]: it receives the request's block chain.
+    pub(crate) reads_request_chain: bool,
 }
 
 impl HintPolicySlot {
@@ -34,6 +36,7 @@ impl HintPolicySlot {
             reads_copy_source: policy
                 .required_worker_inputs()
                 .contains(WorkerInputs::KV_COPY),
+            reads_request_chain: policy.reads_request_chain(),
             name,
             policy,
         }
@@ -96,7 +99,7 @@ impl HintInputs<'_> {
                 .kv_copy_source
                 .as_ref()
                 .filter(|_| slot.reads_copy_source),
-            request_chain: if slot.reads_copy_source {
+            request_chain: if slot.reads_request_chain {
                 self.request_chain
             } else {
                 RequestChain::default()

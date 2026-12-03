@@ -43,6 +43,7 @@
 //!   `dropped_book_selection_during_routing_record_frees_booking_and_claim`).
 
 use super::hint::{BookingHint, booking_hint};
+use dynamo_kv_hashing::routing::compute_seq_hash_for_block;
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
 /// `try_acquire` then `join_initializing` attempts before a commit that finds
@@ -442,12 +443,14 @@ impl SelectionCore {
         // the frontend's `Lease` path discards them.
         let booked_sequence_hashes =
             matches!(admission, SelectionAdmission::Book { .. }).then(|| sequence_hashes.clone());
-        // Hint policies that read the copy source also read the request chain.
-        let hint_sequence_hashes = if book && retain_kv_transfer_chain {
-            sequence_hashes.clone()
-        } else {
-            Vec::new()
-        };
+        // The chain is the public hash of the prompt blocks, whether or not active blocks are
+        // tracked: `sequence_hashes` is empty for a prefill hop and random without KV reuse.
+        let hint_sequence_hashes =
+            if book && retain_kv_transfer_chain && responsibilities.build_request_chain {
+                compute_seq_hash_for_block(&block_hashes)
+            } else {
+                Vec::new()
+            };
         let returned_routing_hashes = return_routing_hashes.then(|| block_hashes.clone());
         let schedule_request = ScheduleRequest {
             mode,

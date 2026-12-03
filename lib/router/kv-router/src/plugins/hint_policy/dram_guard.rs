@@ -251,6 +251,11 @@ impl HintPolicy for DramGuard {
         WorkerInputs::KV_COPY
     }
 
+    // Learns from the request chain.
+    fn reads_request_chain(&self) -> bool {
+        true
+    }
+
     // Replaces `kv_fetch`, so it sends the selection's committed copies.
     fn commitments(&self) -> Commitments {
         Commitments::KV_COPY

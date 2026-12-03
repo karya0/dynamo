@@ -57,6 +57,13 @@ pub trait HintPolicy: Send + Sync + 'static {
         Commitments::NONE
     }
 
+    /// Whether this policy reads [`HintContext::request_chain`]. The router derives and passes
+    /// the chain only when some policy of the role says so, because deriving it costs a hash
+    /// pass per booking.
+    fn reads_request_chain(&self) -> bool {
+        false
+    }
+
     /// Hints for the booked worker, called once per booking and never for previews.
     ///
     /// An error drops only this policy's actions, and the booking proceeds with the other
@@ -108,8 +115,10 @@ impl<'a> RequestChain<'a> {
         }
     }
 
-    /// The router's hash of every full prompt block: `sequence_hashes()[i]` is request block `i`.
-    /// Empty when the booking path doesn't carry them (replayed reservations).
+    /// The router's public chain hash of every full prompt block, independent of active-block
+    /// tracking: `sequence_hashes()[i]` is request block `i`. Empty when the booking path doesn't
+    /// carry them (replayed reservations), or when no policy of the role
+    /// [reads the chain](HintPolicy::reads_request_chain).
     pub fn sequence_hashes(&self) -> &'a [SequenceHash] {
         self.sequence_hashes
     }

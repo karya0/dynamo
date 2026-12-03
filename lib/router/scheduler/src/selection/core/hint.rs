@@ -95,7 +95,11 @@ pub(super) fn booking_hint(
     } else {
         (None, booked_copy)
     };
-    let request_chain = request_chain(&booking);
+    let request_chain = if entry.responsibilities.build_request_chain {
+        request_chain(&booking)
+    } else {
+        RequestChain::default()
+    };
     let inputs = HintInputs {
         request_id: booking.request_id,
         worker: booking.worker,
