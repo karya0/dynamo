@@ -51,8 +51,10 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   blocks its worker holds, earlier turns' generated blocks among them, to the Guard. The vLLM
   decode leg (`_generate_token_mode`, `kv_params` set) applies only `kv.prefetch` actions and
   drops any `kv.fetch` (from `dram_guard` or the default `kv_fetch`), so it never competes with
-  the NIXL load from prefill. A decode role whose selection commits copies is rejected at
-  config resolution (`prefetch_only` takes no commitments). Preconditions: prefill on the KV
+  the NIXL load from prefill. A copy-committing decode selection is rejected at config
+  resolution only when `dram_guard` is the sole consumer. With `[kv_fetch, dram_guard{prefetch_only}]`,
+  `kv_fetch` consumes the commitment (`resolve.rs:155-174`) and the decode leg silently drops the
+  committed fetch. Preconditions: prefill on the KV
   plane, the prefill and decode indexes retain chains
   (`lib/router/scheduler/src/resolve.rs:143-150`), prefill and decode workers on
   `MultiConnector[Nixl, Offloading(kvcr)]` with a `router_hint` tier (`control_ports`), and
@@ -93,8 +95,11 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   committed copy's only.
 - **Late prefetch**: blocks reach the Guard only after a later booking on the worker that
   holds them. A turn's generated blocks are copied at that decode worker's next booking of the
-  session; a session's last turn is copied on its next visit or never. The worker's KVCR
+  session; with more than one decode worker, rebooking on the same worker is chance, not
+  certain. A session's last turn is copied on its next visit or never. The worker's KVCR
   copies only what is in its DRAM when the hint arrives and fails the rest.
+- **Cap spent root-first**: the `max_blocks` cap (64) is spent root-first (`dram_guard.rs`,
+  plan), so a decode booking spends it on prompt blocks before the generated tail.
 - **Repeated prefetch**: there is no "sent" set. Until the Guard reports a block, every
   booking re-sends it, up to the cap.
 - **Two fetch sources**: never sent. The Guard wins only when it alone extends past every
@@ -107,3 +112,28 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   accepted PoC limit; see Namespace scoping).
 - **No metrics**, and no end-to-end test. Unit tests cover the plan, the wire shape and the
   registrar parsing only.
+
+## Launch-packet preconditions (P/D)
+
+- **Identical layout and hash settings**: prefill and decode routers share one `GuardInventory`
+  (`embedded.rs:173-177`; `dram_guard.rs:358` ignores the role). Prefill and decode workers
+  must have an identical KV layout (TP, block size, dtype) and identical vLLM block-hash
+  settings (algorithm, seed). Otherwise KVCR's Guard takes its layout from the first writer
+  and refuses the mismatched peer, and "Guard served" goes red.
+- **Verbatim re-tokenization**: the decode copy of generated blocks helps only if the next
+  prompt re-tokenizes them verbatim. A chat template that strips reasoning from earlier turns
+  breaks the prefix; check this for the e2e model before the run.
+
+## Unverified and known gaps
+
+- **Duplicate prefetch across roles**: each turn N+1, the prefill and decode bookings may both
+  `kv.prefetch` the same unheld turn-N blocks (no "sent" set; `held` is shared). How the
+  Guard handles one hash arriving from two sources at once is unverified. The P/D smoke must
+  check that the Guard inventory has no duplicate or failed keys.
+- **Hint-chain test gap**: `tests.rs:4961` pins only the sequence half of the hint chain. No
+  test drives `dram_guard` `learn()` through `SelectionCore` with tracking off and asserts
+  that both `chain.sequence_hashes()` and `chain.kv_block_hashes()` are non-empty on a
+  prefill booking. The e2e run should log or assert this.
+- **Known PoC P2 (registrar)**: `handlers.py:869` raises `TypeError`, not `ValueError`, on a
+  non-string `action_type`. Only a malformed foreign envelope reaches it. If the function is
+  touched again, add an `isinstance(..., str)` check that raises `ValueError`.
