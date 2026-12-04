@@ -253,6 +253,8 @@ impl DramGuard {
             .sequence_hashes()
             .len()
             .min(chain.kv_block_hashes().len());
+        // A booking with no sequence chain (a prefill hop with block tracking off) has nothing
+        // to record, and must not evict what earlier chains taught.
         if count == 0 {
             return;
         }
@@ -507,6 +509,23 @@ mod tests {
                 .prefetch
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_chain_without_sequence_hashes_learns_nothing() {
+        let policy = DramGuard {
+            role: WorkerType::Prefill,
+            parameters: Parameters {
+                max_tracked_blocks: 2,
+                ..Parameters::default()
+            },
+            inventory: Arc::new(GuardInventory::default()),
+        };
+        let sequence: Vec<SequenceHash> = vec![1000, 1001];
+        let engine = hashes(100..102);
+        policy.learn(&RequestChain::new(&sequence, &engine, 0));
+        policy.learn(&RequestChain::new(&[], &engine, 0));
+        assert_eq!(policy.inventory.state.read().engine_hash.len(), 2);
     }
 
     /// A prefill booking (the role P/D lists the policy on) gets the fetch from the Guard and

@@ -864,11 +864,12 @@ def _build_vllm_kv_hints(
     for raw_action in raw_actions:
         if not isinstance(raw_action, Mapping):
             raise ValueError("each kv_hint action must be an object")
-        if (
-            action_types is not None
-            and raw_action.get("action_type") not in action_types
-        ):
-            continue
+        if action_types is not None:
+            raw_type = raw_action.get("action_type")
+            if not isinstance(raw_type, str):
+                raise ValueError("kv_hint action_type must be a string")
+            if raw_type not in action_types:
+                continue
         payload = raw_action.get("payload")
         if not isinstance(payload, Mapping):
             raise ValueError("kv_hint action payload must be an object")

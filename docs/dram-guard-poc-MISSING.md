@@ -134,6 +134,5 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   test drives `dram_guard` `learn()` through `SelectionCore` with tracking off and asserts
   that both `chain.sequence_hashes()` and `chain.kv_block_hashes()` are non-empty on a
   prefill booking. The e2e run should log or assert this.
-- **Known PoC P2 (registrar)**: `handlers.py:869` raises `TypeError`, not `ValueError`, on a
-  non-string `action_type`. Only a malformed foreign envelope reaches it. If the function is
-  touched again, add an `isinstance(..., str)` check that raises `ValueError`.
+- **Fixed (was PoC P2)**: `_build_vllm_kv_hints` with `action_types` now raises `ValueError`
+  on a non-string `action_type` instead of `TypeError`; covered by `test_kv_hints.py`.
