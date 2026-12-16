@@ -113,6 +113,35 @@ def test_new_instance_changes_the_announced_id_and_forgets_keys():
     assert registrar._key_hashes == {}
 
 
+def test_a_dead_guard_is_not_announced():
+    import asyncio
+
+    from dynamo.dram_guard.registrar import announce_forever
+
+    def announces(health_url):
+        publisher = _Publisher()
+        registrar = Registrar(publisher, "tcp://guard:23280")
+
+        async def run():
+            task = asyncio.create_task(announce_forever(registrar, 0.01, health_url))
+            await asyncio.sleep(0.1)
+            task.cancel()
+
+        asyncio.run(run())
+        return len(publisher.deltas)
+
+    assert announces(None) > 0
+    # Routers stop hearing from a dead Guard, so they expire it with its holdings.
+    assert announces("http://127.0.0.1:1/live") == 0
+
+
+def test_guard_alive_probes_the_url():
+    from dynamo.dram_guard.registrar import guard_alive
+
+    assert guard_alive(None)
+    assert not guard_alive("http://127.0.0.1:1/live")
+
+
 def test_follow_reopens_a_replaced_file(tmp_path):
     import asyncio
     import os

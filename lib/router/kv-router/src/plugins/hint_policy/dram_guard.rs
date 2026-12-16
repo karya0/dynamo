@@ -30,6 +30,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hints::KvSourceLocationsPayload;
@@ -92,9 +93,16 @@ struct GuardState {
     held: HashSet<ExternalSequenceBlockHash>,
     /// Router sequence hash to engine hash, learned from booked chains.
     engine_hash: HashMap<SequenceHash, ExternalSequenceBlockHash>,
+    /// When the registrar last announced the endpoint.
+    announced: Option<Instant>,
 }
 
 impl GuardState {
+    /// Forget the Guard: its endpoint, instance, holdings and the learned hashes.
+    fn forget(&mut self) {
+        *self = Self::default();
+    }
+
     /// The engine hash of request block `position`: from the retained chain, else learned.
     fn engine_hash(
         &self,
@@ -116,8 +124,9 @@ impl GuardInventory {
     /// [`ENDPOINT_KEY_PREFIX`] followed by the Guard's control endpoint. Other keys are ignored.
     ///
     /// A different endpoint or instance id replaces a known one: the new Guard starts empty, so
-    /// the old Guard's holdings and the learned hashes are dropped. Removals apply before
-    /// additions, so a hash named in both lists ends up held.
+    /// the old Guard's holdings and the learned hashes are dropped. An empty endpoint or a removed
+    /// endpoint key forgets the Guard with its holdings. Removals apply before additions, so a
+    /// hash named in both lists ends up held.
     pub fn apply_keys(&self, added: &[String], removed: &[String]) {
         let mut state = self.state.write();
         for id in added
@@ -134,16 +143,24 @@ impl GuardInventory {
             .iter()
             .filter_map(|key| key.strip_prefix(ENDPOINT_KEY_PREFIX))
         {
-            let endpoint = (!endpoint.is_empty()).then(|| endpoint.to_string());
-            if state.endpoint.is_some() && endpoint.is_some() && state.endpoint != endpoint {
+            if endpoint.is_empty() {
+                state.forget();
+                continue;
+            }
+            if state
+                .endpoint
+                .as_deref()
+                .is_some_and(|known| known != endpoint)
+            {
                 state.held.clear();
                 state.engine_hash.clear();
             }
-            state.endpoint = endpoint;
+            state.endpoint = Some(endpoint.to_string());
+            state.announced = Some(Instant::now());
         }
         for key in removed {
             if key.starts_with(ENDPOINT_KEY_PREFIX) {
-                state.endpoint = None;
+                state.forget();
             } else if let Ok(hash) = key.parse::<u64>() {
                 state.held.remove(&ExternalSequenceBlockHash(hash));
             }
@@ -156,6 +173,18 @@ impl GuardInventory {
                 state.held.insert(ExternalSequenceBlockHash(hash));
             }
         }
+    }
+
+    /// Forget an announced Guard whose last announcement is older than `ttl`; true if it did.
+    pub fn expire_silent(&self, now: Instant, ttl: Duration) -> bool {
+        let mut state = self.state.write();
+        let silent = state
+            .announced
+            .is_some_and(|at| now.saturating_duration_since(at) > ttl);
+        if silent {
+            state.forget();
+        }
+        silent
     }
 
     /// The Guard's announced control endpoint.
@@ -251,6 +280,9 @@ struct Parameters {
     fetch: bool,
     /// Send only `kv.prefetch` and take no committed copies (the P/D decode role).
     prefetch_only: bool,
+    /// Forget an announced Guard and its holdings after this long without an announcement;
+    /// must exceed the registrar's announce interval.
+    guard_ttl_seconds: u64,
 }
 
 impl Default for Parameters {
@@ -263,6 +295,7 @@ impl Default for Parameters {
             prefetch: true,
             fetch: true,
             prefetch_only: false,
+            guard_ttl_seconds: 30,
         }
     }
 }
@@ -334,6 +367,13 @@ impl HintPolicy for DramGuard {
         let worker_source_end = worker_source
             .and_then(|source| context.kv_copy_locations(source))
             .map_or(0, |locations| locations.source_prefix_blocks());
+        let ttl = Duration::from_secs(self.parameters.guard_ttl_seconds);
+        if self.inventory.expire_silent(Instant::now(), ttl) {
+            tracing::warn!(
+                target: "dram_guard",
+                "DRAM Guard not announced for {ttl:?}: forgot its endpoint and holdings"
+            );
+        }
         let chain = context.request_chain();
         let (endpoint, plan) = {
             let state = self.inventory.state.read();
@@ -439,6 +479,11 @@ pub(crate) fn register(registry: &mut RouterPluginRegistry) -> Result<(), HintPo
             }
             if parameters.prefetch_only && !parameters.prefetch {
                 return Err(HintPolicyProviderError::new("prefetch_only needs prefetch"));
+            }
+            if parameters.guard_ttl_seconds == 0 {
+                return Err(HintPolicyProviderError::new(
+                    "guard_ttl_seconds must be at least 1",
+                ));
             }
             if parameters.guard_endpoint.as_deref() == Some("") {
                 return Err(HintPolicyProviderError::new(
@@ -798,6 +843,70 @@ mod tests {
         inventory.apply_keys(&announce("b"), &[]);
         assert_eq!(inventory.held_blocks(), 0);
         assert_eq!(inventory.endpoint().as_deref(), Some("tcp://guard:1"));
+    }
+
+    #[test]
+    fn a_silent_guard_expires_with_its_holdings() {
+        let inventory = GuardInventory::default();
+        inventory.apply_keys(
+            &[
+                "endpoint=tcp://guard:1".to_string(),
+                "instance=a".to_string(),
+                "7".to_string(),
+            ],
+            &[],
+        );
+        inventory
+            .state
+            .write()
+            .engine_hash
+            .insert(1000, ExternalSequenceBlockHash(7));
+        let ttl = Duration::from_secs(30);
+        let now = Instant::now();
+        assert!(!inventory.expire_silent(now, ttl));
+        assert_eq!(inventory.held_blocks(), 1);
+        // A dead or replaced Guard stops announcing.
+        assert!(inventory.expire_silent(now + Duration::from_secs(31), ttl));
+        assert_eq!(inventory.endpoint(), None);
+        assert_eq!(inventory.held_blocks(), 0);
+        assert!(inventory.state.read().engine_hash.is_empty());
+        assert!(!inventory.expire_silent(now + Duration::from_secs(62), ttl));
+        // Its replacement starts from nothing, whatever its instance id.
+        inventory.apply_keys(
+            &[
+                "endpoint=tcp://guard:1".to_string(),
+                "instance=a".to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(inventory.endpoint().as_deref(), Some("tcp://guard:1"));
+        assert_eq!(inventory.held_blocks(), 0);
+    }
+
+    #[test]
+    fn clearing_the_endpoint_drops_the_holdings() {
+        let announced = || {
+            let inventory = GuardInventory::default();
+            inventory.apply_keys(
+                &["endpoint=tcp://guard:1".to_string(), "7".to_string()],
+                &[],
+            );
+            inventory
+                .state
+                .write()
+                .engine_hash
+                .insert(1000, ExternalSequenceBlockHash(7));
+            inventory
+        };
+        let removed = announced();
+        removed.apply_keys(&[], &["endpoint=tcp://guard:1".to_string()]);
+        let emptied = announced();
+        emptied.apply_keys(&["endpoint=".to_string()], &[]);
+        for inventory in [removed, emptied] {
+            assert_eq!(inventory.endpoint(), None);
+            assert_eq!(inventory.held_blocks(), 0);
+            assert!(inventory.state.read().engine_hash.is_empty());
+        }
     }
 
     #[test]

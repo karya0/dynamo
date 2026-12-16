@@ -15,7 +15,8 @@ holds, for the `dram_guard` hint policy:
   multimodal embedding cache's delta format: `added_keys` / `removed_keys` hold decimal hashes,
   plus an `endpoint=<guard control endpoint>` key and an `instance=<id>` key, re-announced every
   `--announce-seconds`. A new instance id (registrar restart, or the inventory file replaced)
-  tells routers to forget what they held for the Guard.
+  tells routers to forget what they held for the Guard. With `--guard-health-url` the registrar
+  announces only while the Guard answers it, so routers expire a dead Guard.
 
 Routers subscribe in `dynamo-router-host` (`dram_guard.rs`). A router that starts after a hash
 was published does not learn it: there is no snapshot.
@@ -28,6 +29,7 @@ import asyncio
 import json
 import logging
 import os
+import urllib.request
 import uuid
 from typing import Iterable, Protocol
 
@@ -188,9 +190,22 @@ async def follow(path: str, registrar: Registrar, poll_seconds: float = 0.2) -> 
                     await asyncio.sleep(poll_seconds)
 
 
-async def announce_forever(registrar: Registrar, seconds: float) -> None:
+def guard_alive(url: str | None) -> bool:
+    if url is None:
+        return True
+    try:
+        with urllib.request.urlopen(url, timeout=2) as response:
+            return response.status == 200
+    except OSError:
+        return False
+
+
+async def announce_forever(
+    registrar: Registrar, seconds: float, health_url: str | None = None
+) -> None:
     while True:
-        registrar.announce()
+        if await asyncio.to_thread(guard_alive, health_url):
+            registrar.announce()
         await asyncio.sleep(seconds)
 
 
@@ -210,6 +225,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Defaults to DYN_NAMESPACE; DYN_NAMESPACE_WORKER_SUFFIX is appended, as workers do",
     )
     parser.add_argument("--announce-seconds", type=float, default=10.0)
+    parser.add_argument(
+        "--guard-health-url",
+        default=None,
+        help="Announce only while this URL answers 200 (the Guard's /live)",
+    )
     args = parser.parse_args(argv)
     from dynamo.common.utils.namespace import get_worker_namespace  # needs the bindings
 
@@ -242,7 +262,7 @@ def main() -> None:
             args.inventory_jsonl,
         )
         await asyncio.gather(
-            announce_forever(registrar, args.announce_seconds),
+            announce_forever(registrar, args.announce_seconds, args.guard_health_url),
             follow(args.inventory_jsonl, registrar),
         )
 

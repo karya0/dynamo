@@ -35,6 +35,7 @@ worker_selection:
           prefetch: true                         # this role's booked workers copy to the Guard
           fetch: true                            # best-effort kv.fetch (Guard or worker); alias guard_fetch
           prefetch_only: false                   # only kv.prefetch, no committed copies (P/D decode)
+          guard_ttl_seconds: 30                  # forget a Guard not announced for this long
 ```
 
 The policy is role-agnostic: it acts on the booked worker of whichever role lists it. In a
@@ -42,7 +43,8 @@ P/D graph, list it on `prefill` (copy and fetch) and on `decode` with `prefetch_
 (copy only; see Missing, P/D).
 
 Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
---inventory-jsonl <path> [--namespace <ns>] [--announce-seconds 10]`.
+--inventory-jsonl <path> [--namespace <ns>] [--announce-seconds 10]
+[--guard-health-url http://127.0.0.1:<health-port>/live]`.
 
 ## Missing
 
@@ -67,7 +69,8 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
 - **Hybrid models**: the Guard run is not capped at a worker's recurrent-state checkpoint
   (`hybrid_prefix.rs`, `trim_candidates`). For a hybrid worker with no checkpoint on the prefix
   the candidates are dropped, nothing is prefetched or learned, and the only signal is
-  `kv_blocks=0` in the `dram_guard booking` log (the policy logs a rate-limited info line). Where a checkpoint does
+  `kv_blocks=0` in the `dram_guard booking` line, which is logged on every booking (a separate
+  "no retained KV block hashes" line is logged at most once a minute). Where a checkpoint does
   exist, the Guard run is uncapped and tilts the fetch choice toward the Guard. Whether a hybrid
   vLLM can resume from Guard attention blocks without recurrent state is unverified. Test on a
   dense model, or check `kv_blocks>0` on its bookings first.
@@ -84,13 +87,25 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   id (registrar restart, or the inventory file replaced or truncated) makes routers drop the
   Guard's holdings, also when the replacement keeps the same address. This needs the inventory
   file to be fresh for each Guard lifetime (a per-pod emptyDir, with the Guard and registrar
-  restarting together); a Guard-only restart that appends to the same file is not detected.
+  restarting together); a Guard-only restart that appends to the same file is detected only
+  through `--guard-health-url`, and only when it outlasts `guard_ttl_seconds`; a shorter one
+  resumes under the same instance id with the old holdings.
   A truncate followed by a regrow past the last read offset within one poll interval is not
   detected either, which is one more reason the file must be fresh for each Guard lifetime.
   A subscriber that connects late can also restore an old Guard's holdings after a restart
   (router host subscriber, `lib/router/host/src/lib.rs`). Once the registrar's key-to-hash map
   reaches its cap (2^20), a hashless removal of an evicted mapping is lost and leaves a stale
   holding.
+- **Guard liveness**: the router forgets an announced Guard (endpoint, holdings and learned
+  hashes) when no announcement arrives for `guard_ttl_seconds`, and when the endpoint is
+  cleared (an empty `endpoint=` announcement or a removed `endpoint=` key). It must exceed the
+  registrar's `--announce-seconds`. With `--guard-health-url` (the Guard's `/live`; KVCR's
+  `/ready` returns 503 during the first writer's NIXL registration) the registrar announces
+  only while the Guard answers. Without it, a dead Guard beside a live registrar keeps being
+  announced. Until the TTL passes, bookings can still fetch from a dead Guard; after it, a
+  static `guard_endpoint` is used again with no holdings. Not fixed: the publisher coalesces
+  queued deltas by key, so an old Guard's queued hash can reach routers after the new
+  instance id, in the same event, and count as the new Guard's.
 - **No snapshot**: a router that subscribes late misses earlier stored hashes. Events lost
   while it reconnects are also lost. The endpoint is re-announced, the hashes are not.
 - **Transport reuse**: the registrar reuses the multimodal embedding cache delta event
@@ -157,6 +172,22 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   `kv.prefetch` the same unheld turn-N blocks (no "sent" set; `held` is shared). How the
   Guard handles one hash arriving from two sources at once is unverified. A test should
   check that the Guard inventory has no duplicate or failed keys.
+- **False "held" is never repaired**: a dropped eviction or `removed` event leaves the router
+  counting the block as held (delta-only inventory, no snapshot). The fix belongs to the
+  router or state agent.
+- **Resident keys per hash**: the registrar keeps one last operation per hash, so distinct
+  Guard keys that share a hash collapse into one.
+- **Unreusable Guard fetch**: the Guard can win a fetch for a block the engine cannot reuse
+  (the Guard run is not capped at the worker's reusable prefix).
+- **Registrar restart**: the registrar replays the whole inventory file, so its memory grows
+  with lifetime traffic.
+- **Root-first prefetch cap**: the cap can starve deeper blocks (see Cap spent root-first).
+- **Per-process hash map**: Guard-only blocks are addressable only through one router
+  process's learned map; use a single frontend.
+- **Model identity (open)**: nothing in the Guard path identifies the model. Run one model per
+  namespace, and recreate the Guard on any worker or model change.
+- **Capacity-only Guard (open)**: the Guard stores and serves copies only; it does not promote
+  or restart a worker.
 - **Hint-chain test gap**: the selection-core tests pin only the sequence half of the hint chain. No
   test drives `dram_guard` `learn()` through `SelectionCore` with tracking off and asserts
   that both `chain.sequence_hashes()` and `chain.kv_block_hashes()` are non-empty on a
