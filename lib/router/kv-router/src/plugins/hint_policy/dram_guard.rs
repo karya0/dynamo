@@ -77,10 +77,23 @@ fn prefetch_action(destination: &str, block_hashes: &[ExternalSequenceBlockHash]
     )
 }
 
+/// The default of `guard_ttl_seconds`.
+const DEFAULT_GUARD_TTL_SECONDS: u64 = 30;
+
 /// What this router knows about the Guard. One per routing partition.
-#[derive(Default)]
 pub struct GuardInventory {
     state: RwLock<GuardState>,
+    /// The announce gap past which a returning Guard is taken to have restarted empty.
+    ttl: RwLock<Duration>,
+}
+
+impl Default for GuardInventory {
+    fn default() -> Self {
+        Self {
+            state: RwLock::default(),
+            ttl: RwLock::new(Duration::from_secs(DEFAULT_GUARD_TTL_SECONDS)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -126,8 +139,17 @@ impl GuardInventory {
     /// A different endpoint or instance id replaces a known one: the new Guard starts empty, so
     /// the old Guard's holdings and the learned hashes are dropped. An empty endpoint or a removed
     /// endpoint key forgets the Guard with its holdings. Removals apply before additions, so a
-    /// hash named in both lists ends up held.
+    /// hash named in both lists ends up held. Hash additions are ignored while no endpoint is
+    /// known (before the first announcement, or after a clear), so a cleared Guard cannot be
+    /// repopulated without an announcement that names it. An announcement that arrives after a
+    /// gap longer than the TTL since the previous one means the Guard may have restarted
+    /// without a booking noticing: its holdings are dropped first.
     pub fn apply_keys(&self, added: &[String], removed: &[String]) {
+        self.apply_keys_at(added, removed, Instant::now());
+    }
+
+    fn apply_keys_at(&self, added: &[String], removed: &[String], now: Instant) {
+        let ttl = *self.ttl.read();
         let mut state = self.state.write();
         for id in added
             .iter()
@@ -155,8 +177,15 @@ impl GuardInventory {
                 state.held.clear();
                 state.engine_hash.clear();
             }
+            if state
+                .announced
+                .is_some_and(|at| now.saturating_duration_since(at) > ttl)
+            {
+                state.held.clear();
+                state.engine_hash.clear();
+            }
             state.endpoint = Some(endpoint.to_string());
-            state.announced = Some(Instant::now());
+            state.announced = Some(now);
         }
         for key in removed {
             if key.starts_with(ENDPOINT_KEY_PREFIX) {
@@ -169,10 +198,18 @@ impl GuardInventory {
             if key.starts_with(ENDPOINT_KEY_PREFIX) || key.starts_with(INSTANCE_KEY_PREFIX) {
                 continue;
             }
+            if state.endpoint.is_none() {
+                continue;
+            }
             if let Ok(hash) = key.parse::<u64>() {
                 state.held.insert(ExternalSequenceBlockHash(hash));
             }
         }
+    }
+
+    /// Set the announce gap that expires the Guard (`guard_ttl_seconds`).
+    pub fn set_ttl(&self, ttl: Duration) {
+        *self.ttl.write() = ttl;
     }
 
     /// Forget an announced Guard whose last announcement is older than `ttl`; true if it did.
@@ -295,7 +332,7 @@ impl Default for Parameters {
             prefetch: true,
             fetch: true,
             prefetch_only: false,
-            guard_ttl_seconds: 30,
+            guard_ttl_seconds: DEFAULT_GUARD_TTL_SECONDS,
         }
     }
 }
@@ -491,10 +528,12 @@ pub(crate) fn register(registry: &mut RouterPluginRegistry) -> Result<(), HintPo
                 ));
             }
             Ok(HintPolicyConstructor::new(move |_, role, partition| {
+                let inventory = guard_inventory(partition);
+                inventory.set_ttl(Duration::from_secs(parameters.guard_ttl_seconds));
                 Arc::new(DramGuard {
                     role,
                     parameters: parameters.clone(),
-                    inventory: guard_inventory(partition),
+                    inventory,
                 })
             }))
         }),
@@ -528,7 +567,10 @@ mod tests {
     }
 
     fn keys(range: std::ops::Range<u64>) -> Vec<String> {
-        range.map(|hash| hash.to_string()).collect()
+        // Holdings count only once an endpoint is announced.
+        std::iter::once("endpoint=tcp://guard:23280".to_string())
+            .chain(range.map(|hash| hash.to_string()))
+            .collect()
     }
 
     /// The wire shape KVCR's `kv.prefetch@1.0` parser reads.
@@ -617,7 +659,7 @@ mod tests {
         assert_eq!(with_min(6), None);
 
         // A hole in the Guard ends its run.
-        policy.inventory.apply_keys(&[], &keys(103..104));
+        policy.inventory.apply_keys(&[], &["103".to_string()]);
         assert_eq!(guard_fetch(0), Some(hashes(100..103)));
         assert_eq!(guard_fetch(3), None);
         // Nothing the booked worker holds is resent.
@@ -802,7 +844,10 @@ mod tests {
     #[test]
     fn a_hash_in_both_lists_ends_up_held() {
         let inventory = GuardInventory::default();
-        inventory.apply_keys(&["7".to_string()], &["7".to_string()]);
+        inventory.apply_keys(
+            &["endpoint=tcp://guard:1".to_string(), "7".to_string()],
+            &["7".to_string()],
+        );
         assert_eq!(inventory.held_blocks(), 1);
     }
 
@@ -880,6 +925,56 @@ mod tests {
             &[],
         );
         assert_eq!(inventory.endpoint().as_deref(), Some("tcp://guard:1"));
+        assert_eq!(inventory.held_blocks(), 0);
+    }
+
+    #[test]
+    fn a_guard_back_after_an_idle_ttl_window_starts_empty() {
+        let inventory = GuardInventory::default();
+        let t0 = Instant::now();
+        let announce = vec![
+            "endpoint=tcp://guard:1".to_string(),
+            "instance=a".to_string(),
+        ];
+        inventory.apply_keys_at(&announce, &[], t0);
+        inventory.apply_keys_at(&["7".to_string()], &[], t0);
+        inventory
+            .state
+            .write()
+            .engine_hash
+            .insert(1000, ExternalSequenceBlockHash(7));
+        // An announcement within the TTL keeps the holdings.
+        inventory.apply_keys_at(&announce, &[], t0 + Duration::from_secs(20));
+        assert_eq!(inventory.held_blocks(), 1);
+        // No booking ran expiry; the same Guard id returns after more than the TTL of silence.
+        inventory.apply_keys_at(&announce, &[], t0 + Duration::from_secs(60));
+        assert_eq!(inventory.endpoint().as_deref(), Some("tcp://guard:1"));
+        assert_eq!(inventory.held_blocks(), 0);
+        assert!(inventory.state.read().engine_hash.is_empty());
+        // Hashes in the returning announcement's own event still count.
+        let mut event = announce.clone();
+        event.push("9".to_string());
+        inventory.apply_keys_at(&event, &[], t0 + Duration::from_secs(61));
+        assert_eq!(inventory.held_blocks(), 1);
+    }
+
+    #[test]
+    fn hash_additions_without_an_endpoint_hold_nothing() {
+        let inventory = GuardInventory::default();
+        inventory.apply_keys(
+            &["endpoint=tcp://guard:1".to_string(), "7".to_string()],
+            &[],
+        );
+        // A clear and an addition in one event, then a hash-only event.
+        inventory.apply_keys(&["endpoint=".to_string(), "8".to_string()], &[]);
+        assert_eq!(inventory.endpoint(), None);
+        assert_eq!(inventory.held_blocks(), 0);
+        inventory.apply_keys(&["9".to_string()], &[]);
+        assert_eq!(inventory.held_blocks(), 0);
+        inventory.apply_keys(&["8".to_string()], &["endpoint=tcp://guard:1".to_string()]);
+        assert_eq!(inventory.held_blocks(), 0);
+        // The next announcement starts from nothing.
+        inventory.apply_keys(&["endpoint=tcp://guard:1".to_string()], &[]);
         assert_eq!(inventory.held_blocks(), 0);
     }
 

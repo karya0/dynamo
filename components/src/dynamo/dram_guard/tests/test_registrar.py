@@ -142,6 +142,100 @@ def test_guard_alive_probes_the_url():
     assert not guard_alive("http://127.0.0.1:1/live")
 
 
+def _serve(status):
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_guard_alive_needs_a_200():
+    from dynamo.dram_guard.registrar import guard_alive
+
+    for status, alive in ((200, True), (503, False), (204, False)):
+        server = _serve(status)
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/live"
+            assert guard_alive(url) is alive
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_guard_alive_treats_any_failure_as_not_alive(monkeypatch):
+    import http.client
+
+    from dynamo.dram_guard import registrar
+
+    def raising(error):
+        def open_(*args, **kwargs):
+            raise error
+
+        return open_
+
+    for error in (
+        TimeoutError("timed out"),
+        http.client.RemoteDisconnected("closed"),
+        http.client.BadStatusLine("junk"),
+        ValueError("unknown url type"),
+    ):
+        monkeypatch.setattr(registrar._NO_PROXY, "open", raising(error))
+        assert not registrar.guard_alive("http://guard/live")
+    assert not registrar.guard_alive("not a url")
+
+
+def test_follow_replacement_while_the_probe_fails_does_not_announce(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import os
+
+    from dynamo.dram_guard import registrar as module
+
+    alive = {"up": False}
+    monkeypatch.setattr(module, "guard_alive", lambda url: alive["up"])
+    path = tmp_path / "inventory.jsonl"
+    path.write_text(_line([1]) + "\n")
+    publisher = _Publisher()
+    registrar = Registrar(publisher, "tcp://guard:23280")
+    announcer = module.Announcer(registrar, "http://guard/live")
+
+    def announces():
+        return [d for d in publisher.deltas if d[0] and d[0][0].startswith("endpoint=")]
+
+    async def run():
+        task = asyncio.create_task(
+            module.follow(str(path), registrar, poll_seconds=0.01, announcer=announcer)
+        )
+        await asyncio.sleep(0.1)
+        os.unlink(path)
+        path.write_text(_line([2]) + "\n")
+        await asyncio.sleep(0.2)
+        failing = len(announces())
+        before = registrar._instance_key
+        # The Guard comes back: the next announce carries a new instance id.
+        alive["up"] = True
+        await announcer.announce()
+        task.cancel()
+        return failing, before
+
+    failing, before = asyncio.run(run())
+    assert failing == 0
+    assert len(announces()) == 1
+    assert registrar._instance_key != before
+
+
 def test_follow_reopens_a_replaced_file(tmp_path):
     import asyncio
     import os

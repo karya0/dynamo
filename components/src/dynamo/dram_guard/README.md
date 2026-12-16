@@ -84,12 +84,14 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   were not seen (an inventory the registrar did not read from the start) cannot be resolved; the
   router then keeps holding the block until the Guard instance changes.
 - **Guard restart**: the registrar announces an `instance=<id>` key beside the endpoint. A new
-  id (registrar restart, or the inventory file replaced or truncated) makes routers drop the
-  Guard's holdings, also when the replacement keeps the same address. This needs the inventory
-  file to be fresh for each Guard lifetime (a per-pod emptyDir, with the Guard and registrar
-  restarting together); a Guard-only restart that appends to the same file is detected only
-  through `--guard-health-url`, and only when it outlasts `guard_ttl_seconds`; a shorter one
-  resumes under the same instance id with the old holdings.
+  id (registrar restart, the inventory file replaced or truncated, or the health probe failing
+  and then passing again) makes routers drop the Guard's holdings, also when the replacement
+  keeps the same address. A router also drops the holdings when an announcement arrives more
+  than `guard_ttl_seconds` after the previous one, even if no booking ran in between. This
+  needs the inventory file to be fresh for each Guard lifetime (a per-pod emptyDir, with the
+  Guard and registrar restarting together). A Guard-only restart that appends to the same file
+  and answers its health URL again before the probe notices keeps the same instance id and the
+  old holdings.
   A truncate followed by a regrow past the last read offset within one poll interval is not
   detected either, which is one more reason the file must be fresh for each Guard lifetime.
   A subscriber that connects late can also restore an old Guard's holdings after a restart
@@ -99,9 +101,16 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
 - **Guard liveness**: the router forgets an announced Guard (endpoint, holdings and learned
   hashes) when no announcement arrives for `guard_ttl_seconds`, and when the endpoint is
   cleared (an empty `endpoint=` announcement or a removed `endpoint=` key). It must exceed the
-  registrar's `--announce-seconds`. With `--guard-health-url` (the Guard's `/live`; KVCR's
-  `/ready` returns 503 during the first writer's NIXL registration) the registrar announces
-  only while the Guard answers. Without it, a dead Guard beside a live registrar keeps being
+  registrar's `--announce-seconds` with margin: a live Guard whose announcements are silent
+  past the TTL (a stalled registrar, a failed probe, a lost event) loses its router-side
+  holdings until new acks arrive; there is no hash replay, so the router may prefetch blocks
+  the Guard already holds (its handling of duplicates is unverified). Hash additions are
+  ignored while the router knows no endpoint, so hashes published before the first
+  announcement, or after a clear, are lost. With `--guard-health-url` (use the Guard's
+  `/live`) the registrar announces only while the Guard answers 200; a probe that fails to
+  connect, times out or errors suppresses the announcement and is logged, and the probe
+  ignores `http_proxy`. The health URL gates every announcement, including the one after an
+  inventory file replacement. Without it, a dead Guard beside a live registrar keeps being
   announced. Until the TTL passes, bookings can still fetch from a dead Guard; after it, a
   static `guard_endpoint` is used again with no holdings. Not fixed: the publisher coalesces
   queued deltas by key, so an old Guard's queued hash can reach routers after the new
@@ -179,8 +188,8 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   Guard keys that share a hash collapse into one.
 - **Unreusable Guard fetch**: the Guard can win a fetch for a block the engine cannot reuse
   (the Guard run is not capped at the worker's reusable prefix).
-- **Registrar restart**: the registrar replays the whole inventory file, so its memory grows
-  with lifetime traffic.
+- **Registrar restart**: the registrar replays the whole inventory file from its start, so
+  a large file takes time and transient memory to read; its key map is capped at 2^20 entries.
 - **Root-first prefetch cap**: the cap can starve deeper blocks (see Cap spent root-first).
 - **Per-process hash map**: Guard-only blocks are addressable only through one router
   process's learned map; use a single frontend.

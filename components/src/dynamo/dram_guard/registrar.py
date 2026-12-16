@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import http.client
 import json
 import logging
 import os
+import time
 import urllib.request
 import uuid
 from typing import Iterable, Protocol
@@ -46,8 +48,7 @@ _unresolved_removals_logged = False
 
 
 class DeltaPublisher(Protocol):
-    def publish_delta(self, added_keys: list[str], removed_keys: list[str]) -> None:
-        ...
+    def publish_delta(self, added_keys: list[str], removed_keys: list[str]) -> None: ...
 
 
 def parse_line(
@@ -69,9 +70,7 @@ def parse_line(
     if not isinstance(hashes, list):
         return None
     # bool is an int subclass: never a hash.
-    valid = [
-        h % _U64 for h in hashes if isinstance(h, int) and not isinstance(h, bool)
-    ]
+    valid = [h % _U64 for h in hashes if isinstance(h, int) and not isinstance(h, bool)]
     if len(valid) != len(hashes) and not _dropped_hashes_logged:
         _dropped_hashes_logged = True
         logger.warning(
@@ -157,7 +156,12 @@ def _replaced(file, path: str, inode: int) -> bool:
     return status.st_ino != inode or status.st_size < file.tell()
 
 
-async def follow(path: str, registrar: Registrar, poll_seconds: float = 0.2) -> None:
+async def follow(
+    path: str,
+    registrar: Registrar,
+    poll_seconds: float = 0.2,
+    announcer: Announcer | None = None,
+) -> None:
     """Tail `path` from its start, forwarding complete lines; waits for the file to appear.
 
     When the file is replaced or truncated (a restarted Guard), starts a new instance and
@@ -177,9 +181,12 @@ async def follow(path: str, registrar: Registrar, poll_seconds: float = 0.2) -> 
                 # Checked before each read, so a file that shrank below the read offset is
                 # seen even when it also has new data.
                 if _replaced(file, path, inode):
-                    logger.info("Guard inventory file replaced; starting a new instance")
+                    logger.info(
+                        "Guard inventory file replaced; starting a new instance"
+                    )
                     registrar.new_instance()
-                    registrar.announce()
+                    # Through the probe gate: a failing Guard is not announced.
+                    await (announcer or Announcer(registrar)).announce()
                     break
                 chunk = file.read()
                 if chunk:
@@ -190,22 +197,66 @@ async def follow(path: str, registrar: Registrar, poll_seconds: float = 0.2) -> 
                     await asyncio.sleep(poll_seconds)
 
 
+_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_PROBE_LOG_SECONDS = 60.0
+_last_probe_log = float("-inf")
+
+
 def guard_alive(url: str | None) -> bool:
+    """Whether the Guard answers `url` with 200. Any failure to ask counts as not alive.
+
+    The probe bypasses `http_proxy`: the Guard is a local or in-cluster address.
+    """
+    global _last_probe_log
     if url is None:
         return True
     try:
-        with urllib.request.urlopen(url, timeout=2) as response:
+        with _NO_PROXY.open(url, timeout=2) as response:
             return response.status == 200
-    except OSError:
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        now = time.monotonic()
+        if now - _last_probe_log >= _PROBE_LOG_SECONDS:
+            _last_probe_log = now
+            logger.warning("Guard health probe failed (%s): %r", url, error)
+        return False
+
+
+class Announcer:
+    """Announces the Guard only while its health probe passes; every announce goes through it.
+
+    A Guard that stops answering and then answers again may have restarted empty, so the first
+    announcement after the gap carries a new instance id.
+    """
+
+    def __init__(self, registrar: Registrar, health_url: str | None = None) -> None:
+        self._registrar = registrar
+        self._health_url = health_url
+        self._suppressed = False
+
+    async def announce(self) -> bool:
+        """Probe, then announce if the Guard answers; returns whether it announced."""
+        if await asyncio.to_thread(guard_alive, self._health_url):
+            if self._suppressed:
+                self._suppressed = False
+                logger.info("Guard health probe passes again; announcing resumed")
+                self._registrar.new_instance()
+            self._registrar.announce()
+            return True
+        if not self._suppressed:
+            self._suppressed = True
+            logger.warning("Guard health probe failing; announcements suppressed")
         return False
 
 
 async def announce_forever(
-    registrar: Registrar, seconds: float, health_url: str | None = None
+    registrar: Registrar,
+    seconds: float,
+    health_url: str | None = None,
+    announcer: Announcer | None = None,
 ) -> None:
+    announcer = announcer or Announcer(registrar, health_url)
     while True:
-        if await asyncio.to_thread(guard_alive, health_url):
-            registrar.announce()
+        await announcer.announce()
         await asyncio.sleep(seconds)
 
 
@@ -256,14 +307,15 @@ def main() -> None:
             runtime.endpoint(f"{args.namespace}.{COMPONENT}.{ENDPOINT}")
         )
         registrar = Registrar(publisher, args.guard_endpoint)
+        announcer = Announcer(registrar, args.guard_health_url)
         logger.info(
             "DRAM Guard registrar: %s from %s",
             args.guard_endpoint,
             args.inventory_jsonl,
         )
         await asyncio.gather(
-            announce_forever(registrar, args.announce_seconds, args.guard_health_url),
-            follow(args.inventory_jsonl, registrar),
+            announce_forever(registrar, args.announce_seconds, announcer=announcer),
+            follow(args.inventory_jsonl, registrar, announcer=announcer),
         )
 
     uvloop.run(worker())
