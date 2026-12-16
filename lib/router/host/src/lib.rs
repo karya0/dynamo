@@ -967,7 +967,12 @@ impl KvRouter {
         // worker-selection policy does not read it.
         let required_worker_inputs = prepared.inputs();
         let index_inputs = prepared.prepare_inputs();
-        let hint_policies = prepared.hint_policies().clone();
+        // Scoped to the workers' namespace, so a policy with per-namespace state (`dram_guard`)
+        // keeps two namespaces serving one model apart.
+        let hint_policies = prepared
+            .hint_policies()
+            .clone()
+            .with_scope(endpoint.component().namespace().name());
         let policy_factory = prepared.factory;
         // The model manager gates client construction as well, but preserve the capability boundary for
         // direct KvRouter callers.

@@ -17,7 +17,14 @@ pieces are known to be missing or crude.
 - The registrar (`components/src/dynamo/dram_guard/registrar.py`) tails the Guard's
   inventory JSONL. It publishes hash deltas and the Guard's endpoint.
 - `dynamo-router-host` subscribes when a role lists `dram_guard` and feeds the `GuardInventory`
-  of the router's routing partition (model name + routing group).
+  of the router's worker namespace and routing partition (model name + routing group). The
+  router's hint policies are scoped to the same namespace, so two namespaces that serve one
+  model through one frontend, or share one NATS server, never see each other's Guard.
+- A registrar delta larger than one NATS message (startup or restart replay) is published as
+  several events, each under 1 MiB minus 64 KiB of keys, in queue order (a repeated announce
+  keeps its first place); each key is in one event only, and a router that applies them in
+  order ends in the state one event would give, so nothing is dropped for size. The limit is
+  the NATS default: the event publisher does not expose the server's `max_payload`.
 
 Config:
 
@@ -98,13 +105,6 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   would be cleaner.
 - **No discovery registration**: the Guard is not a cache owner (no R2). The indexer and
   selection give no credit for Guard-held blocks, so worker choice ignores the Guard.
-- **Namespace scoping**: the inventory (endpoint, holdings, learned hashes) is keyed by
-  routing partition (model name + routing group), not namespace; a hint-policy constructor
-  receives no namespace. A frontend that routes one model name in two Dynamo namespaces (a
-  worker rollout, or a global or prefix frontend) feeds both registrars into one inventory, so
-  one namespace's workers can be told to copy to or fetch from the other's Guard. The router
-  host logs one error. Supported: one worker generation per model per frontend; do not roll
-  workers while it runs.
 - **Registrar namespace**: the router host subscribes in the workers' namespace, which carries
   `DYN_NAMESPACE_WORKER_SUFFIX` on an operator DGD. The registrar applies the same suffix
   (`get_worker_namespace`); the Guard component must run with the same suffix (as a worker
@@ -117,7 +117,7 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   config, or the registrar's last announcement.
 - **Hash mapping**: the router can name a Guard block that no worker still holds only through
   a router-hash to engine-hash map. That map is learned from earlier bookings' retained
-  chains. It is cleared, not LRU-evicted, at `max_tracked_blocks`. It is per routing partition,
+  chains. It is cleared, not LRU-evicted, at `max_tracked_blocks`. It is per namespace and routing partition,
   under one `RwLock` that is written on every booking.
 - **Replayed reservations** (`reservations.rs`) carry no sequence hashes. Their chain is the
   committed copy's only.
@@ -134,9 +134,8 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
 - **Policy name**: the router host starts the subscriber only when the hint entry is named
   `dram_guard` (the default name).
 - **Multiple routers**: each `KvRouter` with the policy starts its own subscriber into its
-  partition's inventory. Within one namespace the updates are idempotent, so that is redundant. Subscribers in
-  different namespaces can announce different Guard endpoints into one partition (the
-  accepted PoC limit; see Namespace scoping).
+  namespace's and partition's inventory. Within one namespace the updates are idempotent, so
+  that is redundant (but see Known limitations, P/D subscribers).
 - **No metrics**, and no end-to-end test. Unit tests cover the plan, the wire shape and the
   registrar parsing only.
 
@@ -161,3 +160,40 @@ Registrar: `python -m dynamo.dram_guard --guard-endpoint tcp://<guard>:<port>
   test drives `dram_guard` `learn()` through `SelectionCore` with tracking off and asserts
   that both `chain.sequence_hashes()` and `chain.kv_block_hashes()` are non-empty on a
   prefill booking. An end-to-end test should log or assert this.
+
+## Known limitations
+
+Findings of the frontier review of this PoC (rows of its merged table) that are not fixed:
+
+- **Instance change coalesced with old stores** (row 2): when the publisher's backlog holds an
+  old instance's stores and the replacement's `instance=` key in one event, the router clears
+  the old holdings and then credits the old blocks to the new instance.
+- **Instance change inside a split replay** (row 3, rest): a block stored before and again after
+  an instance change, both in one backlog over the size limit, keeps its first place; if the
+  new `instance=` key lands in a later event, the router clears that block until the Guard
+  re-reports it.
+- **Publish failure** (row 3, rest): a delta the event plane rejects for any reason other than
+  size is logged and dropped, not retried, and the registrar has already advanced its file
+  offset; heartbeats carry no hashes, so those blocks are unknown until the Guard re-reports
+  them.
+- **Dead Guard never expires** (row 4): the router keeps an announced endpoint until another
+  instance announces; a dead Guard still receives `kv.prefetch` and can be named as a `kv.fetch`
+  source. There is no liveness stamp on announces.
+- **P/D subscribers race** (row 5): prefill and decode routers in one namespace apply the same
+  events into one inventory; prefill can apply `add(h), remove(h)` before decode applies its
+  queued `add(h)`, which resurrects an evicted block until the next instance change.
+- **Registrar-only restart** (row 6): a new registrar mints a new instance id and replays the
+  file ms after `create_endpoint`; on the ZMQ event plane a router not yet connected misses the
+  replay, then clears its holdings on the next announce. The Guard restart notes above hold
+  only when the Guard and registrar restart together on a fresh file.
+- **Topology** (row 7): a Guard fetch ignores required transfer topology (`transfer.rs`); an
+  out-of-rack Guard with a longer run wins over an eligible same-rack worker.
+- **Decode commitment** (row 8): see the open defect under Missing, P/D.
+- **Custom hint name** (row 9): a `dram_guard` entry with another `name` runs the policy but
+  starts no subscriber (see Missing, Policy name).
+- **Fetch names blocks the Guard lacks** (row 10): a Guard `kv.fetch` names the whole prefix
+  from block 0, including the booked worker's blocks the Guard is not known to hold.
+- **`request_chain` local set** (row 11): `request_chain` counts only the booked worker as
+  local, not the same local-source set selection uses.
+- **Test and comment nits** (row 12): the registrar follow tests are sleep-timed, and some
+  comments in `registrar.py` and `test_registrar.py` are stale.

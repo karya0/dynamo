@@ -76,7 +76,7 @@ fn prefetch_action(destination: &str, block_hashes: &[ExternalSequenceBlockHash]
     )
 }
 
-/// What this router knows about the Guard. One per routing partition.
+/// What this router knows about the Guard. One per worker namespace and routing partition.
 #[derive(Default)]
 pub struct GuardInventory {
     state: RwLock<GuardState>,
@@ -169,19 +169,19 @@ impl GuardInventory {
     }
 }
 
-/// The Guard inventory of one routing partition, which the router host's registrar subscriber
-/// feeds. Each partition has its own, so one model's learned hashes and Guard endpoint never
-/// reach another's.
-pub fn guard_inventory(partition: RoutingPartitionRef<'_>) -> Arc<GuardInventory> {
-    static INVENTORIES: OnceLock<Mutex<HashMap<RoutingPartitionId, Arc<GuardInventory>>>> =
-        OnceLock::new();
+/// The Guard inventory of one worker namespace's routing partition, which the router host's
+/// registrar subscriber for that namespace feeds. Each namespace and partition has its own, so
+/// one model's (or one namespace's) learned hashes and Guard endpoint never reach another's.
+/// `namespace` is the hint-policy factory's scope; "" when the host set none.
+pub fn guard_inventory(namespace: &str, partition: RoutingPartitionRef<'_>) -> Arc<GuardInventory> {
+    type Key = (String, RoutingPartitionId);
+    static INVENTORIES: OnceLock<Mutex<HashMap<Key, Arc<GuardInventory>>>> = OnceLock::new();
     let mut inventories = INVENTORIES.get_or_init(Default::default).lock();
-    if let Some(inventory) = inventories.get(&partition.into_owned()) {
-        return Arc::clone(inventory);
-    }
-    let inventory = Arc::<GuardInventory>::default();
-    inventories.insert(partition.into_owned(), Arc::clone(&inventory));
-    inventory
+    Arc::clone(
+        inventories
+            .entry((namespace.to_string(), partition.into_owned()))
+            .or_default(),
+    )
 }
 
 /// What one booking sends to and from the Guard.
@@ -445,28 +445,34 @@ pub(crate) fn register(registry: &mut RouterPluginRegistry) -> Result<(), HintPo
                     "guard_endpoint must not be empty",
                 ));
             }
-            Ok(HintPolicyConstructor::new(move |_, role, partition| {
-                Arc::new(DramGuard {
-                    role,
-                    parameters: parameters.clone(),
-                    inventory: guard_inventory(partition),
-                })
-            }))
+            Ok(constructor(parameters))
         }),
         [],
     )
 }
 
+/// Each instance reads the inventory of its factory's scope, the router host's worker namespace.
+fn constructor(parameters: Parameters) -> HintPolicyConstructor {
+    HintPolicyConstructor::scoped(move |_, role, partition, namespace| {
+        Arc::new(DramGuard {
+            role,
+            parameters: parameters.clone(),
+            inventory: guard_inventory(namespace.unwrap_or_default(), partition),
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::hint_policy::HintPolicyFactory;
     use dynamo_kv_hints::KvHint;
     use dynamo_router_protocol::worker::WorkerWithDpRank;
 
     #[test]
     fn inventories_are_scoped_per_partition() {
-        let a = guard_inventory(RoutingPartitionRef::new("model-a", "default"));
-        let b = guard_inventory(RoutingPartitionRef::new("model-b", "default"));
+        let a = guard_inventory("ns", RoutingPartitionRef::new("model-a", "default"));
+        let b = guard_inventory("ns", RoutingPartitionRef::new("model-b", "default"));
         a.apply_keys(
             &["7".to_string(), "endpoint=tcp://guard-a:1".to_string()],
             &[],
@@ -474,8 +480,69 @@ mod tests {
         assert_eq!(a.held_blocks(), 1);
         assert_eq!(b.held_blocks(), 0);
         assert_eq!(b.endpoint(), None);
-        let again = guard_inventory(RoutingPartitionRef::new("model-a", "default"));
+        let again = guard_inventory("ns", RoutingPartitionRef::new("model-a", "default"));
         assert!(Arc::ptr_eq(&a, &again));
+    }
+
+    /// Two worker namespaces serving one model through one router: the policy each namespace's
+    /// factory builds reads the inventory that namespace's registrar subscriber feeds
+    /// (`guard_inventory(namespace, partition)`), never the other namespace's.
+    #[test]
+    fn policies_read_only_their_namespaces_inventory() {
+        let partition = RoutingPartitionRef::new("model-ns-isolation", "default");
+        let factory = HintPolicyFactory::from_roles([(
+            WorkerType::Prefill,
+            vec![(
+                Arc::<str>::from(POLICY_TYPE),
+                constructor(Parameters::default()),
+            )],
+            false,
+        )]);
+        guard_inventory("ns-a", partition).apply_keys(
+            &["endpoint=tcp://guard-a:1".to_string(), "100".to_string()],
+            &[],
+        );
+        guard_inventory("ns-b", partition)
+            .apply_keys(&["endpoint=tcp://guard-b:1".to_string()], &[]);
+        let engine = hashes(100..102);
+        let prefetch = |namespace: &str| {
+            let policies = factory.clone().with_scope(namespace).instances(
+                &Default::default(),
+                WorkerType::Prefill,
+                partition,
+            );
+            let (_, policy) = &policies.policies()[0];
+            let context = HintContext::for_testing(
+                "request-1",
+                WorkerWithDpRank::new(7, 0),
+                RequestChain::new(&[], &engine, 2),
+            );
+            policy
+                .build_hints(&context)
+                .unwrap()
+                .into_iter()
+                .filter(|action| action.action_type == KV_PREFETCH_ACTION_TYPE)
+                .map(|action| serde_json::json!(action.payload))
+                .collect::<Vec<_>>()
+        };
+        // ns-a's Guard holds 100, so only 101 is copied, to ns-a's Guard.
+        assert_eq!(
+            prefetch("ns-a"),
+            [serde_json::json!({
+                "destination_control_endpoint": "tcp://guard-a:1",
+                "block_hashes": [101],
+            })]
+        );
+        // ns-b's Guard holds nothing, so both blocks go to ns-b's Guard.
+        assert_eq!(
+            prefetch("ns-b"),
+            [serde_json::json!({
+                "destination_control_endpoint": "tcp://guard-b:1",
+                "block_hashes": [100, 101],
+            })]
+        );
+        // A third namespace with no registrar sends nothing to either Guard.
+        assert!(prefetch("ns-c").is_empty());
     }
 
     fn hashes(range: std::ops::Range<u64>) -> Vec<ExternalSequenceBlockHash> {
@@ -752,6 +819,33 @@ mod tests {
             Some(&ExternalSequenceBlockHash(15))
         );
         assert_eq!(state.engine_hash.get(&1), None);
+    }
+
+    /// A replay the publisher split into several events (the announce in the first) reaches a
+    /// router that knew the previous instance: applied in order, every replayed hash is held.
+    #[test]
+    fn a_replay_split_into_events_is_held_whole() {
+        let inventory = GuardInventory::default();
+        inventory.apply_keys(
+            &[
+                "endpoint=tcp://guard:1".to_string(),
+                "instance=old".to_string(),
+                "7".to_string(),
+            ],
+            &[],
+        );
+        let mut first = vec![
+            "endpoint=tcp://guard:1".to_string(),
+            "instance=new".to_string(),
+        ];
+        first.extend(keys(100..150));
+        inventory.apply_keys(&first, &[]);
+        inventory.apply_keys(&keys(150..200), &[]);
+        inventory.apply_keys(&keys(200..250), &[]);
+        assert_eq!(inventory.held_blocks(), 150);
+        let state = inventory.state.read();
+        assert!(!state.held.contains(&ExternalSequenceBlockHash(7)));
+        assert_eq!(state.instance.as_deref(), Some("new"));
     }
 
     #[test]

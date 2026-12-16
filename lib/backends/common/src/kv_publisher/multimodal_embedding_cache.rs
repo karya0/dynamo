@@ -20,6 +20,14 @@ use dynamo_state_sync::indexer::{
 // grow memory without limit; if it fills, routing cache state may become stale.
 const CACHE_UPDATE_CHANNEL_CAPACITY: usize = 4096;
 
+// NATS rejects a message over the server's max_payload (1 MiB by default) and the
+// event publisher does not expose the server's value, so a coalesced delta is split
+// into events whose keys fit in 1 MiB minus headroom for the envelope and subject.
+const MAX_EVENT_KEY_BYTES: usize = 1024 * 1024 - 64 * 1024;
+// Upper bound of a msgpack string header, counted per key.
+const KEY_OVERHEAD_BYTES: usize = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CacheDeltaAction {
     Added,
     Removed,
@@ -117,56 +125,174 @@ async fn run_multimodal_embedding_cache_processor(
                     break;
                 };
 
-                let event = MultimodalEmbeddingCacheEvent {
-                    worker_id,
-                    update: coalesce_delta_backlog(update, &mut rx),
-                };
-
-                if let Err(error) = publisher.publish(&event).await {
-                    tracing::warn!(
-                        error = %error,
-                        "failed to publish embedding cache state"
-                    );
+                let delta = coalesce_delta_backlog(update, &mut rx);
+                for update in split_delta(delta, MAX_EVENT_KEY_BYTES) {
+                    let event = MultimodalEmbeddingCacheEvent { worker_id, update };
+                    if let Err(error) = publisher.publish(&event).await {
+                        tracing::warn!(
+                            error = %error,
+                            "failed to publish embedding cache state"
+                        );
+                    }
                 }
             }
         }
     }
 }
 
+/// The net operation of every key in the backlog, in queue order: a key sits where its net
+/// operation was first queued, and moves only when that operation changes. A repeated
+/// announcement keeps its place ahead of what was queued after it.
 fn coalesce_delta_backlog(
     first_update: MultimodalEmbeddingCacheUpdate,
     rx: &mut mpsc::Receiver<MultimodalEmbeddingCacheUpdate>,
-) -> MultimodalEmbeddingCacheUpdate {
-    let mut net_delta = HashMap::new();
-    merge_delta(&mut net_delta, first_update);
+) -> Vec<(String, CacheDeltaAction)> {
+    let mut ops = Vec::new();
+    let mut last = HashMap::new();
+    merge_delta(&mut ops, &mut last, first_update);
 
     while let Ok(update) = rx.try_recv() {
-        merge_delta(&mut net_delta, update);
+        merge_delta(&mut ops, &mut last, update);
     }
 
-    let mut added_keys = Vec::new();
-    let mut removed_keys = Vec::new();
-    for (key, action) in net_delta {
-        match action {
-            CacheDeltaAction::Added => added_keys.push(key),
-            CacheDeltaAction::Removed => removed_keys.push(key),
-        }
-    }
-
-    MultimodalEmbeddingCacheUpdate {
-        added_keys,
-        removed_keys,
-    }
+    ops.into_iter()
+        .enumerate()
+        .filter(|(index, (key, _))| last.get(key) == Some(index))
+        .map(|(_, op)| op)
+        .collect()
 }
 
 fn merge_delta(
-    net_delta: &mut HashMap<String, CacheDeltaAction>,
+    ops: &mut Vec<(String, CacheDeltaAction)>,
+    last: &mut HashMap<String, usize>,
     update: MultimodalEmbeddingCacheUpdate,
 ) {
-    for key in update.added_keys {
-        net_delta.insert(key, CacheDeltaAction::Added);
+    let added = update
+        .added_keys
+        .into_iter()
+        .map(|key| (key, CacheDeltaAction::Added));
+    let removed = update
+        .removed_keys
+        .into_iter()
+        .map(|key| (key, CacheDeltaAction::Removed));
+    for (key, action) in added.chain(removed) {
+        if last.get(&key).is_some_and(|&index| ops[index].1 == action) {
+            continue;
+        }
+        last.insert(key.clone(), ops.len());
+        ops.push((key, action));
     }
-    for key in update.removed_keys {
-        net_delta.insert(key, CacheDeltaAction::Removed);
+}
+
+/// Split a coalesced delta, in order, into updates whose keys fit in `max_key_bytes`. Each key
+/// appears in one update only, so the updates apply independently and, in order, leave a
+/// subscriber in the state the whole delta would. A delta that fits is one update.
+fn split_delta(
+    delta: Vec<(String, CacheDeltaAction)>,
+    max_key_bytes: usize,
+) -> Vec<MultimodalEmbeddingCacheUpdate> {
+    let mut updates = Vec::new();
+    let mut current = MultimodalEmbeddingCacheUpdate {
+        added_keys: Vec::new(),
+        removed_keys: Vec::new(),
+    };
+    let mut bytes = 0;
+    for (key, action) in delta {
+        let size = key.len() + KEY_OVERHEAD_BYTES;
+        if bytes + size > max_key_bytes && bytes > 0 {
+            updates.push(std::mem::replace(
+                &mut current,
+                MultimodalEmbeddingCacheUpdate {
+                    added_keys: Vec::new(),
+                    removed_keys: Vec::new(),
+                },
+            ));
+            bytes = 0;
+        }
+        bytes += size;
+        match action {
+            CacheDeltaAction::Added => current.added_keys.push(key),
+            CacheDeltaAction::Removed => current.removed_keys.push(key),
+        }
+    }
+    if bytes > 0 {
+        updates.push(current);
+    }
+    updates
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    const NATS_DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
+
+    fn update(added: &[String], removed: &[String]) -> MultimodalEmbeddingCacheUpdate {
+        MultimodalEmbeddingCacheUpdate {
+            added_keys: added.to_vec(),
+            removed_keys: removed.to_vec(),
+        }
+    }
+
+    /// A DRAM Guard registrar's startup: the announce, a replay of 60k 20-digit hashes (over
+    /// 1 MiB of keys) and some removals, then a repeated announce. Every event fits in a NATS
+    /// message, every key is published once with its net operation, and the announce keys stay
+    /// first, so a router that applies the events in order never clears the replayed hashes.
+    #[test]
+    fn a_delta_over_the_payload_limit_is_split_without_losing_a_key() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let announce = vec![
+            "endpoint=tcp://guard:23280".to_string(),
+            "instance=abc".to_string(),
+        ];
+        let added: Vec<String> = (0..60_000u64)
+            .map(|i| (10_000_000_000_000_000_000 + i).to_string())
+            .collect();
+        let removed: Vec<String> = (0..1_000u64)
+            .map(|i| (12_000_000_000_000_000_000 + i).to_string())
+            .collect();
+        tx.try_send(update(&added, &removed)).unwrap();
+        // Re-adding a removed key moves it to its last operation.
+        tx.try_send(update(&removed[..1], &[])).unwrap();
+        tx.try_send(update(&announce, &[])).unwrap();
+        let delta = coalesce_delta_backlog(update(&announce, &[]), &mut rx);
+        let updates = split_delta(delta, MAX_EVENT_KEY_BYTES);
+
+        assert!(updates.len() > 1);
+        assert_eq!(updates[0].added_keys[..2], announce[..]);
+        assert_eq!(updates.last().unwrap().added_keys.last(), Some(&removed[0]));
+        let mut seen_added = HashSet::new();
+        let mut seen_removed = HashSet::new();
+        for update in &updates {
+            let event = MultimodalEmbeddingCacheEvent {
+                worker_id: u64::MAX,
+                update: update.clone(),
+            };
+            let payload = rmp_serde::to_vec_named(&event).unwrap();
+            // Leaves room for the envelope and subject.
+            assert!(payload.len() + 4096 <= NATS_DEFAULT_MAX_PAYLOAD);
+            for key in &update.added_keys {
+                assert!(seen_added.insert(key.clone()), "{key} published twice");
+            }
+            for key in &update.removed_keys {
+                assert!(seen_removed.insert(key.clone()), "{key} published twice");
+            }
+        }
+        let mut expected_added: HashSet<String> = announce.iter().chain(&added).cloned().collect();
+        expected_added.insert(removed[0].clone());
+        let expected_removed: HashSet<String> = removed[1..].iter().cloned().collect();
+        assert_eq!(seen_added, expected_added);
+        assert_eq!(seen_removed, expected_removed);
+    }
+
+    #[test]
+    fn a_delta_under_the_limit_is_one_update() {
+        let (_tx, mut rx) = mpsc::channel(1);
+        let keys = vec!["a".to_string(), "b".to_string()];
+        let delta = coalesce_delta_backlog(update(&keys, &["c".to_string()]), &mut rx);
+        let updates = split_delta(delta, MAX_EVENT_KEY_BYTES);
+        assert_eq!(updates, [update(&keys, &["c".to_string()])]);
     }
 }

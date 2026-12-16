@@ -235,7 +235,12 @@ impl HintPolicyError {
     }
 }
 
-type Construct = dyn for<'a> Fn(&SelectionConfig, WorkerType, RoutingPartitionRef<'a>) -> Arc<dyn HintPolicy>
+type Construct = dyn for<'a> Fn(
+        &SelectionConfig,
+        WorkerType,
+        RoutingPartitionRef<'a>,
+        Option<&'a str>,
+    ) -> Arc<dyn HintPolicy>
     + Send
     + Sync;
 
@@ -248,6 +253,28 @@ impl HintPolicyConstructor {
     pub fn new<F>(construct: F) -> Self
     where
         F: for<'a> Fn(&SelectionConfig, WorkerType, RoutingPartitionRef<'a>) -> Arc<dyn HintPolicy>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self(Arc::new(
+            move |config: &SelectionConfig,
+                  worker_type: WorkerType,
+                  partition: RoutingPartitionRef<'_>,
+                  _: Option<&str>| construct(config, worker_type, partition),
+        ))
+    }
+
+    /// As [`Self::new`], for a policy that also keys its state by the factory's scope
+    /// ([`HintPolicyFactory::with_scope`]; `None` when the host set none).
+    pub fn scoped<F>(construct: F) -> Self
+    where
+        F: for<'a> Fn(
+                &SelectionConfig,
+                WorkerType,
+                RoutingPartitionRef<'a>,
+                Option<&'a str>,
+            ) -> Arc<dyn HintPolicy>
             + Send
             + Sync
             + 'static,
@@ -266,8 +293,9 @@ impl HintPolicyConstructor {
         config: &SelectionConfig,
         worker_type: WorkerType,
         partition: RoutingPartitionRef<'_>,
+        scope: Option<&str>,
     ) -> Arc<dyn HintPolicy> {
-        (self.0)(config, worker_type, partition)
+        (self.0)(config, worker_type, partition, scope)
     }
 }
 
@@ -299,6 +327,8 @@ struct ResolvedRole {
 #[derive(Clone)]
 pub struct HintPolicyFactory {
     roles: Arc<[ResolvedRole; 4]>,
+    /// Passed to [`HintPolicyConstructor::scoped`] policies (the router host's worker namespace).
+    scope: Option<Arc<str>>,
 }
 
 impl HintPolicyFactory {
@@ -306,6 +336,7 @@ impl HintPolicyFactory {
     pub fn none() -> Self {
         Self {
             roles: Arc::new(Default::default()),
+            scope: None,
         }
     }
 
@@ -337,6 +368,7 @@ impl HintPolicyFactory {
         };
         Ok(Self {
             roles: Arc::new([role.clone(), role.clone(), role.clone(), role]),
+            scope: None,
         })
     }
 
@@ -357,7 +389,15 @@ impl HintPolicyFactory {
         }
         Self {
             roles: Arc::new(resolved),
+            scope: None,
         }
+    }
+
+    /// The same policies, constructed with `scope`, which [`HintPolicyConstructor::scoped`]
+    /// policies use to keep the state of one scope (a worker namespace) apart from another's.
+    pub fn with_scope(mut self, scope: impl Into<Arc<str>>) -> Self {
+        self.scope = Some(scope.into());
+        self
     }
 
     /// The configured policy names for a worker role, in order.
@@ -390,7 +430,12 @@ impl HintPolicyFactory {
                 .map(|policy| {
                     (
                         Arc::clone(&policy.name),
-                        policy.constructor.construct(config, worker_type, partition),
+                        policy.constructor.construct(
+                            config,
+                            worker_type,
+                            partition,
+                            self.scope.as_deref(),
+                        ),
                     )
                 })
                 .collect(),
