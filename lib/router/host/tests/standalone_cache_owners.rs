@@ -10,9 +10,10 @@ use dynamo_kv_events::{
         KvCacheStoreData, KvCacheStoredBlockData, RouterEvent,
     },
     residency::{ResidencyOwner, StorageTier},
+    zmq_wire::{RawKvEvent, ZmqEventNormalizer},
 };
 use dynamo_kv_hashing::{
-    ExternalSequenceBlockHash,
+    ExternalSequenceBlockHash, LocalBlockHash,
     routing::{BlockHashOptions, compute_block_hash_for_seq},
 };
 use dynamo_kv_hints::{
@@ -45,6 +46,7 @@ use dynamo_runtime::{
 use dynamo_state_sync::membership::{
     KvSourceMembershipCoordinator, kv_state_agent::RouterHintAdvertisement,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 const BLOCK_SIZE: u32 = 2;
@@ -56,6 +58,82 @@ const PREFILL_OWNER: &str = "tcp://prefill-owner:9000";
 const PROMPT_A: [u32; 5] = [11, 12, 13, 14, 15];
 const PROMPT_B: [u32; 5] = [11, 12, 21, 22, 23];
 const PROMPT_RESTARTED_A: [u32; 5] = [31, 32, 33, 34, 35];
+
+/// The test-only JSON exchanged with KVCR. The prototype accepts text-only
+/// metadata. Extend the fixture schema before sending multimodal metadata.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuardBlock {
+    native_hash: u64,
+    routing_hash: u64,
+    tokens_hash: u64,
+    parent_hash: Option<u64>,
+    position: u32,
+    mm_extra_info: Option<serde_json::Value>,
+}
+
+const BRIDGE_NATIVE_HASHES: [u64; 2] = [1001, 1002];
+
+fn normalized_guard_blocks() -> Result<Vec<GuardBlock>> {
+    let mut normalizer = ZmqEventNormalizer::new(BLOCK_SIZE);
+    normalizer.translate_native_block_ids();
+    let worker = WorkerWithDpRank::new(WORKER_ID, 0);
+    let mut records = Vec::new();
+    let mut native_parent = None;
+    for (position, (tokens, native_hash)) in PROMPT_A
+        .chunks_exact(BLOCK_SIZE as usize)
+        .zip(BRIDGE_NATIVE_HASHES)
+        .enumerate()
+    {
+        // Model two consecutive vLLM store notifications. The second event
+        // starts at a native parent which the stock normalizer must translate.
+        let raw: RawKvEvent = serde_json::from_value(serde_json::json!({
+            "type": "BlockStored",
+            "block_hashes": [native_hash],
+            "parent_block_hash": native_parent,
+            "token_ids": tokens,
+            "block_size": BLOCK_SIZE,
+        }))?;
+        let event = normalizer
+            .normalize(raw, position as u64, worker)
+            .context("normalizer dropped a fixture store")?;
+        let KvCacheEventData::Stored(store) = event.event.data else {
+            anyhow::bail!("fixture event did not normalize to a store");
+        };
+        let [block] = store.blocks.as_slice() else {
+            anyhow::bail!("expected one normalized block per fixture event");
+        };
+        let mapping = event.block_id_mapping.context("missing native alias")?;
+        let [alias] = mapping.stored.as_slice() else {
+            anyhow::bail!("expected one native alias per fixture event");
+        };
+        assert_eq!(alias.native.0, native_hash);
+        assert_eq!(alias.routing, block.block_hash);
+        assert_ne!(alias.routing, alias.native);
+        ensure!(block.mm_extra_info.is_none(), "text-only fixture required");
+        records.push(GuardBlock {
+            native_hash: alias.native.0,
+            routing_hash: block.block_hash.0,
+            tokens_hash: block.tokens_hash.0,
+            parent_hash: store.parent_hash.map(|hash| hash.0),
+            position: position as u32,
+            mm_extra_info: None,
+        });
+        native_parent = Some(native_hash);
+    }
+    assert_eq!(records[0].parent_hash, None);
+    assert_eq!(records[1].parent_hash, Some(records[0].routing_hash));
+    Ok(records)
+}
+
+#[test]
+#[ignore = "exports the cross-repository KVCR fixture on demand"]
+fn export_normalized_guard_metadata() -> Result<()> {
+    let path = std::env::var_os("DYNAMO_OWNER_METADATA_OUT")
+        .context("set DYNAMO_OWNER_METADATA_OUT to the output JSON path")?;
+    serde_json::to_writer_pretty(std::fs::File::create(path)?, &normalized_guard_blocks()?)?;
+    Ok(())
+}
 
 fn owner_id(slot: u8) -> CacheOwnerId {
     CacheOwnerId::new(
@@ -254,50 +332,22 @@ async fn wait_for_fetch(
     })?
 }
 
-#[tokio::test]
-async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
+struct RouterFixture {
+    router: KvRouter,
+    _workers: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
+    _policy: tempfile::NamedTempFile,
+}
+
+async fn start_router(drt: &DistributedRuntime, endpoint: &Endpoint) -> Result<RouterFixture> {
     let mut registry = RouterPluginRegistry::default();
     dynamo_router_policies::register(&mut registry)?;
-    ensure!(
-        install_router_plugin_registry(registry),
-        "test registry already installed"
-    );
+    // Both tests in this binary install the same built-in registry.
+    install_router_plugin_registry(registry);
     let mut policy = tempfile::NamedTempFile::new()?;
     writeln!(
         policy,
         "worker_selection:\n  aggregated:\n    type: kvcr\n    parameters: {{shared_cache_multiplier: 0.5}}"
     )?;
-
-    let runtime = Runtime::from_current()?;
-    let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
-    let namespace = drt.namespace("standalone-owner-test")?;
-    let component = namespace.component("worker")?;
-    let endpoint = component.endpoint("generate");
-    let a_id = owner_id(4);
-    let b_id = owner_id(5);
-    let a = start_owner(
-        namespace.component("guard-a")?.endpoint("owner"),
-        &endpoint,
-        a_id,
-        GUARD_A,
-        "aggregated",
-    )
-    .await?;
-    let b = start_owner(
-        namespace.component("guard-b")?.endpoint("owner"),
-        &endpoint,
-        b_id,
-        GUARD_B,
-        "aggregated",
-    )
-    .await?;
-    assert!(a.status().attachment.is_none());
-    assert!(b.status().attachment.is_none());
-    // Seed before the router starts so its first fetch requires native recovery.
-    a.publish(prefix_event(a_id, &PROMPT_A, [101, 102], [1001, 1002]))
-        .await?;
-    b.publish(prefix_event(b_id, &PROMPT_B, [101, 103], [2001, 2003]))
-        .await?;
 
     let mut worker = ModelRuntimeConfig::default();
     worker.set_engine_specific(
@@ -305,7 +355,7 @@ async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
         KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
     )?;
     worker.set_engine_specific(KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, "aggregated")?;
-    let (_workers_tx, workers) = watch::channel(HashMap::from([(WORKER_ID, worker)]));
+    let (workers_tx, workers) = watch::channel(HashMap::from([(WORKER_ID, worker)]));
     let membership =
         KvSourceMembershipCoordinator::start(endpoint.id(), workers.clone(), drt.discovery())
             .subscribe();
@@ -332,9 +382,111 @@ async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
         None,
     )
     .await?;
+    Ok(RouterFixture {
+        router,
+        _workers: workers_tx,
+        _policy: policy,
+    })
+}
 
-    wait_for_fetch(&router, &PROMPT_A, &[(GUARD_A, &[1001, 1002])]).await?;
-    wait_for_fetch(&router, &PROMPT_B, &[(GUARD_B, &[2001, 2003])]).await?;
+#[tokio::test]
+#[ignore = "requires confirmed metadata output from the KVCR transfer test"]
+async fn fetch_after_guard_metadata_roundtrip() -> Result<()> {
+    let path = std::env::var_os("DYNAMO_OWNER_METADATA_IN")
+        .context("set DYNAMO_OWNER_METADATA_IN to the confirmed JSON path")?;
+    let confirmed: Vec<GuardBlock> = serde_json::from_reader(std::fs::File::open(path)?)?;
+    assert_eq!(confirmed, normalized_guard_blocks()?);
+
+    let runtime = Runtime::from_current()?;
+    let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
+    let namespace = drt.namespace("guard-metadata-roundtrip")?;
+    let endpoint = namespace.component("worker")?.endpoint("generate");
+    let id = owner_id(4);
+    let guard = start_owner(
+        namespace.component("guard")?.endpoint("owner"),
+        &endpoint,
+        id,
+        GUARD_A,
+        "aggregated",
+    )
+    .await?;
+    assert!(guard.status().attachment.is_none());
+    for block in confirmed {
+        let routing = ExternalSequenceBlockHash(block.routing_hash);
+        let mut event = owner_event(
+            id,
+            KvCacheEventData::Stored(KvCacheStoreData {
+                parent_hash: block.parent_hash.map(ExternalSequenceBlockHash),
+                start_position: Some(block.position),
+                blocks: vec![KvCacheStoredBlockData {
+                    block_hash: routing,
+                    tokens_hash: LocalBlockHash(block.tokens_hash),
+                    mm_extra_info: None,
+                }],
+            }),
+        );
+        event.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
+            stored: vec![BlockIdMapping {
+                native: ExternalSequenceBlockHash(block.native_hash),
+                routing,
+            }],
+            removed: Vec::new(),
+        }));
+        guard.publish(event).await?;
+    }
+    let fixture = start_router(&drt, &endpoint).await?;
+    wait_for_fetch(
+        &fixture.router,
+        &PROMPT_A,
+        &[(GUARD_A, &BRIDGE_NATIVE_HASHES)],
+    )
+    .await?;
+    wait_for_fetch(
+        &fixture.router,
+        &PROMPT_B,
+        &[(GUARD_A, &BRIDGE_NATIVE_HASHES[..1])],
+    )
+    .await?;
+    guard.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
+    let runtime = Runtime::from_current()?;
+    let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
+    let namespace = drt.namespace("standalone-owner-test")?;
+    let endpoint = namespace.component("worker")?.endpoint("generate");
+    let a_id = owner_id(4);
+    let b_id = owner_id(5);
+    let a = start_owner(
+        namespace.component("guard-a")?.endpoint("owner"),
+        &endpoint,
+        a_id,
+        GUARD_A,
+        "aggregated",
+    )
+    .await?;
+    let b = start_owner(
+        namespace.component("guard-b")?.endpoint("owner"),
+        &endpoint,
+        b_id,
+        GUARD_B,
+        "aggregated",
+    )
+    .await?;
+    assert!(a.status().attachment.is_none());
+    assert!(b.status().attachment.is_none());
+    // Seed before the router starts so its first fetch requires native recovery.
+    a.publish(prefix_event(a_id, &PROMPT_A, [101, 102], [1001, 1002]))
+        .await?;
+    b.publish(prefix_event(b_id, &PROMPT_B, [101, 103], [2001, 2003]))
+        .await?;
+    let fixture = start_router(&drt, &endpoint).await?;
+    let router = &fixture.router;
+
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_A, &[1001, 1002])]).await?;
+    wait_for_fetch(router, &PROMPT_B, &[(GUARD_B, &[2001, 2003])]).await?;
 
     // One owner evicts its suffix. The other owner can still serve the shared root.
     let mut remove = owner_event(
@@ -348,19 +500,14 @@ async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
         removed: vec![ExternalSequenceBlockHash(1002)],
     }));
     a.publish(remove).await?;
-    wait_for_fetch(
-        &router,
-        &PROMPT_A,
-        &[(GUARD_A, &[1001]), (GUARD_B, &[2001])],
-    )
-    .await?;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_A, &[1001]), (GUARD_B, &[2001])]).await?;
     // Refill the longer prefix so falling back to B proves that A was withdrawn.
     a.publish(prefix_event(a_id, &PROMPT_A, [101, 102], [1001, 1002]))
         .await?;
-    wait_for_fetch(&router, &PROMPT_A, &[(GUARD_A, &[1001, 1002])]).await?;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_A, &[1001, 1002])]).await?;
     a.shutdown().await?;
-    wait_for_fetch(&router, &PROMPT_A, &[(GUARD_B, &[2001])]).await?;
-    wait_for_fetch(&router, &PROMPT_B, &[(GUARD_B, &[2001, 2003])]).await?;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_B, &[2001])]).await?;
+    wait_for_fetch(router, &PROMPT_B, &[(GUARD_B, &[2001, 2003])]).await?;
 
     let restarted = start_owner(
         namespace.component("guard-a-restarted")?.endpoint("owner"),
@@ -383,13 +530,8 @@ async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
             [3004, 3005],
         ))
         .await?;
-    wait_for_fetch(
-        &router,
-        &PROMPT_RESTARTED_A,
-        &[(RESTARTED_A, &[3004, 3005])],
-    )
-    .await?;
-    wait_for_fetch(&router, &PROMPT_A, &[(GUARD_B, &[2001])]).await?;
+    wait_for_fetch(router, &PROMPT_RESTARTED_A, &[(RESTARTED_A, &[3004, 3005])]).await?;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_B, &[2001])]).await?;
 
     let prefill_id = owner_id(6);
     let prefill = start_owner(
@@ -408,10 +550,10 @@ async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
             [4001, 4002],
         ))
         .await?;
-    wait_for_indexed_owner(&router, &PROMPT_A, prefill_id).await?;
+    wait_for_indexed_owner(router, &PROMPT_A, prefill_id).await?;
     // This is a router booking with a mock worker config. It checks the hint,
     // without dispatching to an inference worker or performing the transfer.
-    wait_for_fetch(&router, &PROMPT_A, &[(GUARD_B, &[2001])]).await?;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_B, &[2001])]).await?;
     prefill.shutdown().await?;
     restarted.shutdown().await?;
     b.shutdown().await?;
