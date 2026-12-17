@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hints::KvSourceLocationsPayload;
@@ -175,13 +175,18 @@ impl GuardInventory {
 /// `namespace` is the hint-policy factory's scope; "" when the host set none.
 pub fn guard_inventory(namespace: &str, partition: RoutingPartitionRef<'_>) -> Arc<GuardInventory> {
     type Key = (String, RoutingPartitionId);
-    static INVENTORIES: OnceLock<Mutex<HashMap<Key, Arc<GuardInventory>>>> = OnceLock::new();
+    // Weak, so a namespace whose subscriber and policies are all gone (a rolled-out
+    // `DYN_NAMESPACE_WORKER_SUFFIX`) releases its inventory; dead entries are pruned on each call.
+    static INVENTORIES: OnceLock<Mutex<HashMap<Key, Weak<GuardInventory>>>> = OnceLock::new();
     let mut inventories = INVENTORIES.get_or_init(Default::default).lock();
-    Arc::clone(
-        inventories
-            .entry((namespace.to_string(), partition.into_owned()))
-            .or_default(),
-    )
+    inventories.retain(|_, inventory| inventory.strong_count() > 0);
+    let key = (namespace.to_string(), partition.into_owned());
+    if let Some(inventory) = inventories.get(&key).and_then(Weak::upgrade) {
+        return inventory;
+    }
+    let inventory = Arc::<GuardInventory>::default();
+    inventories.insert(key, Arc::downgrade(&inventory));
+    inventory
 }
 
 /// What one booking sends to and from the Guard.
@@ -498,12 +503,14 @@ mod tests {
             )],
             false,
         )]);
-        guard_inventory("ns-a", partition).apply_keys(
+        // The subscribers own the inventories (the registry holds them weakly).
+        let inventory_a = guard_inventory("ns-a", partition);
+        inventory_a.apply_keys(
             &["endpoint=tcp://guard-a:1".to_string(), "100".to_string()],
             &[],
         );
-        guard_inventory("ns-b", partition)
-            .apply_keys(&["endpoint=tcp://guard-b:1".to_string()], &[]);
+        let inventory_b = guard_inventory("ns-b", partition);
+        inventory_b.apply_keys(&["endpoint=tcp://guard-b:1".to_string()], &[]);
         let engine = hashes(100..102);
         let prefetch = |namespace: &str| {
             let policies = factory.clone().with_scope(namespace).instances(
@@ -543,6 +550,17 @@ mod tests {
         );
         // A third namespace with no registrar sends nothing to either Guard.
         assert!(prefetch("ns-c").is_empty());
+        drop((inventory_a, inventory_b));
+    }
+
+    #[test]
+    fn an_inventory_is_released_when_its_last_owner_drops() {
+        let partition = RoutingPartitionRef::new("model-weak", "group");
+        let held = guard_inventory("ns-weak", partition);
+        held.apply_keys(&["endpoint=tcp://guard:1".to_string()], &[]);
+        assert!(Arc::ptr_eq(&held, &guard_inventory("ns-weak", partition)));
+        drop(held);
+        assert!(guard_inventory("ns-weak", partition).endpoint().is_none());
     }
 
     fn hashes(range: std::ops::Range<u64>) -> Vec<ExternalSequenceBlockHash> {
