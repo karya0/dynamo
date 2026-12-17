@@ -23,8 +23,9 @@ pieces are known to be missing or crude.
 - A registrar delta larger than one NATS message (startup or restart replay) is published as
   several events, each under 1 MiB minus 64 KiB of keys, in queue order (a repeated announce
   keeps its first place); each key is in one event only, and a router that applies them in
-  order ends in the state one event would give, so nothing is dropped for size. The limit is
-  the NATS default: the event publisher does not expose the server's `max_payload`.
+  order ends in the state one event would give, unless an instance change falls inside a split
+  backlog (see Known limitations). A single key over the limit is dropped with a WARN. The
+  limit is the NATS default: the event publisher does not expose the server's `max_payload`.
 
 Config:
 
