@@ -31,7 +31,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData};
+use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
 use dynamo_kv_events::placement::PlacementEvent;
 use dynamo_kv_events::residency::{ResidencyDomain, ResidencyOwner, StorageTier};
 use dynamo_kv_events::zmq_wire::{
@@ -145,6 +145,15 @@ pub struct KvStateAgentConfig {
     pub sockets: KvStateAgentSockets,
 }
 
+/// Configuration for a cache owner that runs without an inference worker.
+#[derive(Clone)]
+pub struct StandaloneCacheOwnerConfig {
+    pub endpoint: Endpoint,
+    pub kv_state_endpoint: EndpointId,
+    pub slot: KvStateAgentSlotConfig,
+    pub kv_block_size: u32,
+}
+
 /// Host-wide sockets a slot can share with its siblings.
 #[derive(Clone, Default)]
 pub struct KvStateAgentSockets {
@@ -251,6 +260,10 @@ enum ControlCommand {
         generation: u64,
         response: oneshot::Sender<()>,
     },
+    PublishStandaloneOwner {
+        event: RouterEvent,
+        response: oneshot::Sender<Result<()>>,
+    },
     Shutdown {
         response: oneshot::Sender<()>,
     },
@@ -279,7 +292,7 @@ struct Coordinator<P> {
 }
 
 impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
-    async fn run(mut self, cancel: CancellationToken) {
+    async fn run(mut self, cancel: CancellationToken) -> bool {
         loop {
             tokio::select! {
                 biased;
@@ -298,6 +311,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 }
             }
         }
+        self.cache_owner_domain_failed
     }
 
     async fn handle_control(&mut self, command: ControlCommand) -> bool {
@@ -359,11 +373,34 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 let _ = response.send(());
                 false
             }
+            ControlCommand::PublishStandaloneOwner { event, response } => {
+                let _ = response.send(self.publish_standalone_owner(event).await);
+                self.cache_owner_domain_failed
+            }
             ControlCommand::Shutdown { response } => {
                 let _ = response.send(());
                 true
             }
         }
+    }
+
+    async fn publish_standalone_owner(&mut self, mut event: RouterEvent) -> Result<()> {
+        if self.cache_owner_domain_failed {
+            anyhow::bail!("standalone cache owner is unready after a local index failure");
+        }
+        event.event.event_id = self.next_outbound_id;
+        self.next_outbound_id = self
+            .next_outbound_id
+            .checked_add(1)
+            .context("standalone cache owner outbound cursor exhausted")?;
+        if let Err(error) = admit_local_event(Some(&self.local_indexer), &event).await {
+            self.cache_owner_domain_failed = true;
+            self.publish_status();
+            return Err(error).context("failed to admit standalone cache owner event locally");
+        }
+        let result = self.publisher.publish_events(&[event]).await;
+        self.status.store_outbound_cursor(self.outbound_cursor());
+        result.context("failed to publish standalone cache owner event")
     }
 
     async fn attach(&mut self, attachment: &mut Attachment) -> Result<()> {
@@ -870,6 +907,10 @@ pub struct KvStateAgent {
 
 impl KvStateAgent {
     pub async fn start(config: KvStateAgentConfig) -> Result<Self> {
+        Self::start_inner(config, false).await
+    }
+
+    async fn start_inner(config: KvStateAgentConfig, standalone_owner: bool) -> Result<Self> {
         if config.kv_block_size == 0 {
             anyhow::bail!("kv_block_size cannot be zero");
         }
@@ -979,29 +1020,52 @@ impl KvStateAgent {
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let (ingress_tx, ingress_rx) = mpsc::unbounded_channel();
         let coordinator_cancel = cancel.child_token();
-        let coordinator = component.drt().runtime().secondary().spawn(
-            Coordinator {
-                publisher: EventPlanePublisher(event_publisher),
-                local_indexer,
-                identity: identity.clone(),
-                slot_dp_rank: config.slot.global_dp_rank,
-                process_local_inventory: config.process_local_inventory,
-                status: status.clone(),
-                withdrawal_tx,
-                control_rx,
-                ingress_rx,
-                attachment: None,
-                ingress_generation: None,
-                next_outbound_id: 1,
-                next_attachment_generation: 1,
-                source_cursor: SourceCursorState::default(),
-                dedup: EventDedupFilter::new(),
-                worker_domain_failed: false,
-                cache_owner_domain_failed: false,
-                source_failed: false,
+        let coordinator = Coordinator {
+            publisher: EventPlanePublisher(event_publisher),
+            local_indexer,
+            identity: identity.clone(),
+            slot_dp_rank: config.slot.global_dp_rank,
+            process_local_inventory: config.process_local_inventory,
+            status: status.clone(),
+            withdrawal_tx,
+            control_rx,
+            ingress_rx,
+            attachment: None,
+            ingress_generation: None,
+            next_outbound_id: 1,
+            next_attachment_generation: 1,
+            source_cursor: SourceCursorState::default(),
+            dedup: EventDedupFilter::new(),
+            worker_domain_failed: false,
+            cache_owner_domain_failed: false,
+            source_failed: false,
+        };
+        let drt = component.drt();
+        let runtime = drt.runtime().secondary();
+        let withdraw_owner = standalone_owner.then(|| {
+            (
+                drt.discovery(),
+                runtime.clone(),
+                persistent_source.clone(),
+                drt.primary_token(),
+            )
+        });
+        let coordinator = runtime.spawn(async move {
+            if coordinator.run(coordinator_cancel).await
+                && let Some((discovery, runtime, source, token)) = withdraw_owner
+            {
+                // Discovery withdrawal fences a source routers have already projected.
+                // Retire it even if the caller dropped the publication future.
+                withdraw_on_shutdown(
+                    discovery,
+                    &runtime,
+                    &source,
+                    "standalone cache owner advertisement",
+                    token,
+                )
+                .await;
             }
-            .run(coordinator_cancel),
-        );
+        });
 
         let agent = Self {
             component,
@@ -1311,6 +1375,79 @@ impl Drop for KvStateAgent {
         {
             supervisor.abort();
         }
+    }
+}
+
+/// A V2 state source for a cache with its own lifetime and no engine attachment.
+///
+/// The caller remains responsible for reporting committed residency changes in order.
+/// The local recovery index can replay accepted events, but cannot recover a mutation
+/// the caller omitted. Call [`Self::shutdown`] before dropping the source. To
+/// resynchronize after a gap, start a fresh source and replay the current inventory.
+pub struct StandaloneCacheOwner {
+    agent: KvStateAgent,
+}
+
+impl StandaloneCacheOwner {
+    pub async fn start(config: StandaloneCacheOwnerConfig) -> Result<Self> {
+        let agent = KvStateAgent::start_inner(
+            KvStateAgentConfig {
+                endpoint: config.endpoint,
+                kv_state_endpoint: config.kv_state_endpoint,
+                slot: config.slot,
+                kv_block_size: config.kv_block_size,
+                // Use the existing owned-residency discriminator for V2 discovery.
+                // This source accepts normalized events and never starts a raw listener.
+                ingress_protocol: KvStateIngressProtocol::VllmResidencyV1,
+                process_local_inventory: false,
+                sockets: KvStateAgentSockets::default(),
+            },
+            true,
+        )
+        .await?;
+        Ok(Self { agent })
+    }
+
+    pub fn status(&self) -> Arc<KvStateAgentStatus> {
+        self.agent.status()
+    }
+
+    /// Admit one normalized stored or removed event to local recovery and publish it.
+    ///
+    /// The source assigns the outbound event ID. Success does not wait for an
+    /// indexer mutation to complete or a router to receive the event. If publication
+    /// fails after local admission, the event retains its ID in local recovery.
+    /// A local admission failure retires the source and starts discovery withdrawal.
+    /// Cancellation after enqueue does not retract the event. Shut down the source
+    /// if a canceled call leaves its inventory uncertain.
+    pub async fn publish(&self, mut event: RouterEvent) -> Result<()> {
+        if event.state_source != Some(self.agent.identity.cache_owner_id)
+            || event.event.dp_rank != self.agent.slot_dp_rank
+            || !matches!(
+                event.resolved_residency_domain(),
+                Ok(ResidencyDomain::CacheOwner)
+            )
+        {
+            anyhow::bail!("event does not match the standalone cache owner, rank, or tier");
+        }
+        if matches!(event.event.data, KvCacheEventData::Cleared) {
+            anyhow::bail!("standalone cache owner publishes only stored and removed events");
+        }
+        // CacheOwner events have no inference worker. The V2 frame requires a worker field.
+        event.worker_id = 0;
+        let (response, received) = oneshot::channel();
+        self.agent
+            .control_tx
+            .send(ControlCommand::PublishStandaloneOwner { event, response })
+            .await
+            .context("standalone cache owner is closed")?;
+        received
+            .await
+            .context("standalone cache owner publication response was dropped")?
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
+        self.agent.shutdown().await
     }
 }
 
@@ -3299,6 +3436,127 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(record.lock().await.is_none());
         assert!(discovery.list(sources).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn standalone_owner_accepts_only_its_residency_without_an_attachment() -> Result<()> {
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        let runtime =
+            DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
+                .await?;
+        let component = runtime
+            .namespace("standalone-owner-test")?
+            .component("guard")?;
+        let owner = cache_owner_id();
+        let other_owner = CacheOwnerId::new(
+            owner.pool(),
+            StableDpSlotId::new([5; 16], IdentitySource::Explicit),
+        );
+        let publisher = StandaloneCacheOwner::start(StandaloneCacheOwnerConfig {
+            endpoint: component.endpoint("test"),
+            kv_state_endpoint: EndpointId::from("standalone-owner-test.backend.generate"),
+            slot: KvStateAgentSlotConfig {
+                cache_owner_id: owner,
+                global_dp_rank: 3,
+                router_hint_source: RouterHintAdvertisement::default(),
+            },
+            kv_block_size: 4,
+        })
+        .await?;
+
+        let worker = WorkerWithDpRank::new(17, 3);
+        let block = store(worker, ResidencyDomain::CacheOwner, None, 101, 11).event;
+        let wrong_domain =
+            RouterEvent::new(worker.worker_id, block.clone()).with_state_source(owner);
+        let wrong_owner =
+            RouterEvent::with_cache_owner(0, block.clone(), StorageTier::HostPinned, other_owner);
+        assert!(publisher.publish(wrong_domain).await.is_err());
+        assert!(publisher.publish(wrong_owner).await.is_err());
+        assert_eq!(publisher.status().outbound_cursor, 0);
+
+        publisher
+            .publish(RouterEvent::with_cache_owner(
+                0,
+                block,
+                StorageTier::HostPinned,
+                owner,
+            ))
+            .await?;
+        let status = publisher.status();
+        assert!(status.attachment.is_none());
+        assert!(status.cache_owner_ready);
+        assert_eq!(status.outbound_cursor, 1);
+
+        publisher.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unready_standalone_owner_retires_after_caller_drops_response() -> Result<()> {
+        let cancel = CancellationToken::new();
+        let owner = cache_owner_id();
+        let identity = KvStateAgentIdentity {
+            cache_owner_id: owner,
+            publisher_id: 41,
+            protocol_version: KvStateProtocolVersion::V2,
+        };
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
+        let (_ingress_tx, ingress_rx) = mpsc::unbounded_channel();
+        let coordinator = Coordinator {
+            publisher: RecordingSink::default(),
+            local_indexer: Arc::new(LocalKvIndexer::new(
+                cancel.child_token(),
+                4,
+                Arc::new(KvIndexerMetrics::new_unregistered()),
+                32,
+            )),
+            identity: identity.clone(),
+            slot_dp_rank: 3,
+            process_local_inventory: false,
+            status: Arc::new(KvStateAgentStatusCell::new(KvStateAgentStatus {
+                identity,
+                attachment: None,
+                cache_owner_ready: false,
+                outbound_cursor: 0,
+            })),
+            withdrawal_tx: mpsc::unbounded_channel().0,
+            control_rx,
+            ingress_rx,
+            attachment: None,
+            ingress_generation: None,
+            next_outbound_id: 1,
+            next_attachment_generation: 1,
+            source_cursor: SourceCursorState::default(),
+            dedup: EventDedupFilter::new(),
+            worker_domain_failed: false,
+            cache_owner_domain_failed: true,
+            source_failed: false,
+        };
+        let block = store(
+            WorkerWithDpRank::new(0, 3),
+            ResidencyDomain::CacheOwner,
+            None,
+            101,
+            11,
+        );
+        let (response, received) = oneshot::channel();
+        drop(received);
+        control_tx
+            .send(ControlCommand::PublishStandaloneOwner {
+                event: RouterEvent::with_cache_owner(
+                    0,
+                    block.event,
+                    StorageTier::HostPinned,
+                    owner,
+                ),
+                response,
+            })
+            .await?;
+
+        assert!(tokio::time::timeout(Duration::from_secs(1), coordinator.run(cancel)).await?);
+        assert!(control_tx.is_closed());
+        Ok(())
     }
 
     #[tokio::test]
