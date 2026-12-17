@@ -102,6 +102,53 @@ impl NativeBlockIds {
         self.sources.get_or_init(DashMap::default);
     }
 
+    pub(crate) fn has_source_aliases(&self, owner: ResidencyOwner) -> bool {
+        self.sources
+            .get()
+            .is_some_and(|ids| ids.contains_key(&source(owner)))
+    }
+
+    /// Source-lane lookup. Skip unknown translated IDs. A publisher without
+    /// translations stores native IDs directly.
+    pub(crate) fn lookup_native(
+        &self,
+        owner: ResidencyOwner,
+        hashes: &[ExternalSequenceBlockHash],
+    ) -> Vec<BlockIdMapping> {
+        let ids = self.sources.get().and_then(|ids| ids.get(&source(owner)));
+        hashes
+            .iter()
+            .filter_map(|&native| {
+                let routing = match &ids {
+                    Some(ids) => *ids.native.get(&native)?,
+                    None => native,
+                };
+                Some(BlockIdMapping { native, routing })
+            })
+            .collect()
+    }
+
+    /// This path supports one native alias per destination block. Keep a retry
+    /// idempotent and reject either direction of a conflicting alias.
+    pub(crate) fn accepts_residency_aliases(
+        &self,
+        owner: ResidencyOwner,
+        mappings: &[BlockIdMapping],
+    ) -> bool {
+        let Some(ids) = self.sources.get().and_then(|ids| ids.get(&source(owner))) else {
+            return true;
+        };
+        mappings.iter().all(|mapping| {
+            ids.native
+                .get(&mapping.native)
+                .is_none_or(|&routing| routing == mapping.routing)
+                && ids
+                    .routing
+                    .get(&mapping.routing)
+                    .is_none_or(|aliases| aliases.first == mapping.native && aliases.rest.is_none())
+        })
+    }
+
     /// Called on the same mutation lane as the event's index write.
     pub(crate) fn observe(&self, event: &RouterEvent) {
         if matches!(event.event.data, KvCacheEventData::Cleared) {

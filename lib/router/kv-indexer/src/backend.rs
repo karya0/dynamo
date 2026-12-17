@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use dynamo_router_protocol::identity::CacheOwnerId;
 use tokio_util::sync::CancellationToken;
 
 use crate::ConcurrentRadixTreeCompressed;
@@ -14,7 +15,8 @@ use crate::checkpoint_lanes::LaneBarrier;
 use crate::config::{ApproximateCachePolicyKind, IndexerConfig};
 use crate::prelude::{
     DpRank, ExternalSequenceBlockHash, KvCacheEventData, LocalBlockHash, OverlapScores,
-    ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, WorkerId, WorkerWithDpRank,
+    ResidencyOwner, ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, StorageTier,
+    WorkerId, WorkerWithDpRank,
 };
 use crate::pruning::PruneConfig;
 use crate::{
@@ -734,6 +736,67 @@ impl Indexer {
                 lower_tier.checkpoint_lanes().admit(event)
             }
             Self::Remote { .. } | Self::None => (Some(event), Ok(LaneBarrier::default())),
+        }
+    }
+
+    /// Attach a copied host-pinned prefix to an independent cache owner using
+    /// existing source metadata. The native hashes must cover one full rooted
+    /// prefix, in any order.
+    ///
+    /// The caller must validate source publisher and destination incarnations
+    /// within this index's routing partition and serialize updates per owner.
+    /// A missing source prefix (including after router restart) is a miss
+    /// until the source's full KV events have been recovered.
+    pub async fn add_cache_owner_residency(
+        &self,
+        source: ResidencyOwner,
+        owner: CacheOwnerId,
+        native_hashes: &[ExternalSequenceBlockHash],
+    ) -> Result<(), KvRouterError> {
+        if native_hashes.is_empty() {
+            return Ok(());
+        }
+        if let ResidencyOwner::CacheOwner(source_owner) = source
+            && (source_owner == owner
+                || source_owner.pool().indexer_domain() != owner.pool().indexer_domain())
+        {
+            return Err(KvRouterError::Unsupported(
+                "copied residency requires distinct owners in the same indexer domain".into(),
+            ));
+        }
+        let tier = self
+            .cache_residency_tier()?
+            .ok_or(KvRouterError::BlockNotFound)?;
+        tier.add_cache_owner_residency(source, owner, native_hashes)
+            .await
+    }
+
+    /// Withdraw copied blocks by their native IDs under the destination owner.
+    /// Source-worker metadata may already have been removed.
+    pub async fn remove_cache_owner_residency(
+        &self,
+        owner: CacheOwnerId,
+        native_hashes: &[ExternalSequenceBlockHash],
+    ) -> Result<(), KvRouterError> {
+        if !native_hashes.is_empty()
+            && let Some(tier) = self.cache_residency_tier()?
+        {
+            tier.remove_cache_owner_residency(owner, native_hashes)
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn cache_residency_tier(
+        &self,
+    ) -> Result<Option<Arc<ThreadPoolIndexer<crate::LowerTierIndexer>>>, KvRouterError> {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                Ok(lower_tier.get(StorageTier::HostPinned))
+            }
+            Self::None | Self::Remote { .. } => Err(KvRouterError::Unsupported(
+                "cache residency events require a local indexer".into(),
+            )),
         }
     }
 
