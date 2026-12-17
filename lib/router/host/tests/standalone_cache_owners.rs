@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, io::Write, sync::Arc, time::Duration};
+use std::{collections::HashMap, ffi::OsStr, io::Write, process::Stdio, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -54,13 +54,17 @@ use dynamo_runtime::{
     transports::event_plane::EventPublisher,
 };
 use dynamo_state_sync::{
-    indexer::WorkerKvQueryReply,
+    indexer::{GuardResidencySnapshot, WorkerKvQueryReply},
     membership::{
         KvEventSource, KvSourceMembershipCoordinator, kv_state_agent::RouterHintAdvertisement,
     },
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::watch,
+};
 
 const BLOCK_SIZE: u32 = 2;
 const WORKER_ID: u64 = 7;
@@ -522,7 +526,14 @@ async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
         .context("full-metadata owner lifecycle")?;
     verify_residency_only(&drt)
         .await
-        .context("native-hash-only owner lifecycle")
+        .context("native-hash-only owner lifecycle")?;
+    if let Some(python) = std::env::var_os("DYNAMO_LIVE_GUARD_PYTHON") {
+        verify_live_guard(&drt, &python)
+            .await
+            .context("live KVCR Guard residency lifecycle")?;
+        eprintln!("verified live KVCR Guard residency snapshots against native fetch hints");
+    }
+    Ok(())
 }
 
 async fn verify_standalone_owners(drt: &DistributedRuntime) -> Result<()> {
@@ -842,5 +853,250 @@ async fn verify_residency_only(drt: &DistributedRuntime) -> Result<()> {
     ));
     wait_for_fetch(&cold.router, &PROMPT_A, &[]).await?;
     guard.shutdown().await?;
+    Ok(())
+}
+
+struct GuardProcess {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl GuardProcess {
+    fn start(
+        python: &OsStr,
+        guard: &StandaloneCacheOwner,
+        source: &StandaloneCacheOwner,
+        source_id: CacheOwnerId,
+    ) -> Result<Self> {
+        let worktree = std::env::var_os("DYNAMO_LIVE_GUARD_KVCR")
+            .context("set DYNAMO_LIVE_GUARD_KVCR to the KVCR worktree")?;
+        let mut child = Command::new(python)
+            .current_dir(&worktree)
+            .env("GAAS_LIVE_GUARD", "1")
+            .env(
+                "GAAS_GUARD_INCARNATION",
+                guard.status().identity.publisher_id.to_string(),
+            )
+            .env("GAAS_SOURCE_ID", source_id.to_string())
+            .env(
+                "GAAS_SOURCE_INCARNATION",
+                source.status().identity.publisher_id.to_string(),
+            )
+            .args([
+                "-m",
+                "pytest",
+                "-q",
+                "-s",
+                "tests/unit/test_capacity_guard.py::test_live_residency_snapshots",
+            ])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.take().context("missing Guard stdin")?;
+        let output = BufReader::new(child.stdout.take().context("missing Guard stdout")?);
+        Ok(Self {
+            child,
+            input,
+            output,
+        })
+    }
+
+    async fn snapshot(&mut self, command: &str) -> Result<String> {
+        self.input
+            .write_all(format!("{command}\n").as_bytes())
+            .await?;
+        let mut ignored = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut line = String::new();
+            loop {
+                if self.output.read_line(&mut line).await? == 0 {
+                    anyhow::bail!("KVCR fixture exited before {command}: {}", ignored.join(""));
+                }
+                if let Some(snapshot) = line.strip_prefix("GUARD_SNAPSHOT ") {
+                    return Ok(snapshot.to_owned());
+                }
+                ignored.push(std::mem::take(&mut line));
+            }
+        })
+        .await
+        .with_context(|| format!("KVCR fixture timed out on {command}: {}", ignored.join("")))?
+    }
+
+    async fn stop(mut self) -> Result<()> {
+        self.input.write_all(b"stop\n").await?;
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await??;
+        ensure!(status.success(), "KVCR fixture failed: {status}");
+        Ok(())
+    }
+}
+
+async fn publish_normalized_source(owner: &StandaloneCacheOwner, id: CacheOwnerId) -> Result<()> {
+    // A cache owner represents the worker-backed KVCR tier. Its index gets
+    // canonical metadata from Dynamo normalization, while the Guard's process
+    // receives only the two identities and performs the native-hash copy.
+    for event in normalized_worker_events(SOURCE_WORKER)? {
+        let mut owned = owner_event(id, event.event.data);
+        owned.block_id_mapping = event.block_id_mapping;
+        owner.publish(owned).await?;
+    }
+    Ok(())
+}
+
+async fn apply_when_ready(router: &KvRouter, id: CacheOwnerId, snapshot: &str) -> Result<()> {
+    let mut last = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match apply_snapshot(router, id, snapshot).await {
+                Ok(()) => return Ok(()),
+                Err(error) => last = Some(error),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("Guard was never ready for its receipt: {last:?}"))?
+}
+
+async fn apply_snapshot(router: &KvRouter, id: CacheOwnerId, snapshot: &str) -> Result<()> {
+    let snapshot: GuardResidencySnapshot = serde_json::from_str(snapshot)?;
+    router.apply_guard_residency_snapshot(id, snapshot).await
+}
+
+async fn wait_for_source_withdrawal(router: &KvRouter, source: CacheOwnerId) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if router
+                .dump_events()
+                .await?
+                .iter()
+                .all(|event| event.state_source != Some(source))
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("source owner was never withdrawn")?
+}
+
+async fn verify_live_guard(drt: &DistributedRuntime, python: &OsStr) -> Result<()> {
+    let namespace = drt.namespace("live-guard-residency")?;
+    let endpoint = namespace.component("worker")?.endpoint("generate");
+    let guard_id = owner_id(4);
+    let source_id = owner_id(5);
+    let guard = start_owner(
+        namespace.component("guard")?.endpoint("owner"),
+        &endpoint,
+        guard_id,
+        GUARD_A,
+        "aggregated",
+    )
+    .await?;
+    // Keep the source eligible for prefix resolution but ineligible to serve
+    // the aggregated request's fetch hint, so the decision proves Guard use.
+    let source = start_owner(
+        namespace.component("source")?.endpoint("owner"),
+        &endpoint,
+        source_id,
+        PREFILL_OWNER,
+        "prefill",
+    )
+    .await?;
+    let mut process = GuardProcess::start(python, &guard, &source, source_id)?;
+    // Actual Guard settlement arrives before the router has recovered either
+    // owner. Accept the cut when the Guard is ready. Source metadata can
+    // arrive later, and the next cut retries the unresolved addition.
+    let early = process.snapshot("copy").await?;
+    let fixture = start_router(drt, &endpoint).await?;
+    let router = &fixture.router;
+    apply_when_ready(router, guard_id, &early).await?;
+    wait_for_fetch(router, &PROMPT_A, &[]).await?;
+    publish_normalized_source(&source, source_id).await?;
+    wait_for_indexed_owner(router, &PROMPT_A, source_id).await?;
+    apply_snapshot(router, guard_id, &early).await?;
+    wait_for_fetch(router, &PROMPT_A, &[]).await?;
+    let full = process.snapshot("snapshot").await?;
+    apply_snapshot(router, guard_id, &full).await?;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_A, &BRIDGE_NATIVE_HASHES)]).await?;
+
+    // Poll an unchanged Guard before the five-second lease ends. It should
+    // remain usable beyond the original deadline, then expire if polling stops.
+    tokio::time::sleep(Duration::from_millis(2700)).await;
+    let full = process.snapshot("snapshot").await?;
+    apply_snapshot(router, guard_id, &full).await?;
+    tokio::time::sleep(Duration::from_millis(2700)).await;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_A, &BRIDGE_NATIVE_HASHES)]).await?;
+    // The original source remains recoverable. The expired sequence still
+    // cannot repopulate resident blocks, but a fresh cut can.
+    wait_for_fetch(router, &PROMPT_A, &[]).await?;
+    apply_snapshot(router, guard_id, &full).await?;
+    wait_for_fetch(router, &PROMPT_A, &[]).await?;
+    let full = process.snapshot("snapshot").await?;
+    apply_snapshot(router, guard_id, &full).await?;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_A, &BRIDGE_NATIVE_HASHES)]).await?;
+
+    source.shutdown().await?;
+    wait_for_source_withdrawal(router, source_id).await?;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_A, &BRIDGE_NATIVE_HASHES)]).await?;
+    // Deliver a later full snapshot after losing an eviction and a refill. Its
+    // retained root must still resolve after the source publisher has departed.
+    process.snapshot("remove").await?;
+    let skipped = process.snapshot("copy").await?;
+    let short = process.snapshot("remove").await?;
+    apply_snapshot(router, guard_id, &short).await?;
+    apply_snapshot(router, guard_id, &skipped).await?;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_A, &BRIDGE_NATIVE_HASHES[..1])]).await?;
+
+    let replacement = start_owner(
+        namespace.component("source-replacement")?.endpoint("owner"),
+        &endpoint,
+        source_id,
+        PREFILL_OWNER,
+        "prefill",
+    )
+    .await?;
+    assert_ne!(
+        source.status().identity.publisher_id,
+        replacement.status().identity.publisher_id
+    );
+    publish_normalized_source(&replacement, source_id).await?;
+    wait_for_indexed_owner(router, &PROMPT_A, source_id).await?;
+    let old_source = process.snapshot("copy").await?;
+    apply_snapshot(router, guard_id, &old_source).await?;
+    wait_for_fetch(router, &PROMPT_A, &[(GUARD_A, &BRIDGE_NATIVE_HASHES[..1])]).await?;
+
+    replacement.shutdown().await?;
+    drop(fixture);
+    let cold = start_router(drt, &endpoint).await?;
+    apply_when_ready(&cold.router, guard_id, &old_source).await?;
+    wait_for_fetch(&cold.router, &PROMPT_A, &[]).await?;
+
+    guard.shutdown().await?;
+    let restarted = start_owner(
+        namespace.component("restarted-guard")?.endpoint("owner"),
+        &endpoint,
+        guard_id,
+        RESTARTED_A,
+        "aggregated",
+    )
+    .await?;
+    assert_ne!(
+        guard.status().identity.publisher_id,
+        restarted.status().identity.publisher_id
+    );
+    let mut restarted_process = GuardProcess::start(python, &restarted, &replacement, source_id)?;
+    let empty = restarted_process.snapshot("snapshot").await?;
+    apply_when_ready(&cold.router, guard_id, &empty).await?;
+    assert!(
+        apply_snapshot(&cold.router, guard_id, &old_source)
+            .await
+            .is_err()
+    );
+    restarted.shutdown().await?;
+    restarted_process.stop().await?;
+    process.stop().await?;
     Ok(())
 }
