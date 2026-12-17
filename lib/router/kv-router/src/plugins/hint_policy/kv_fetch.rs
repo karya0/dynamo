@@ -112,6 +112,9 @@ fn kvcr_fetch(
     let locations = context
         .kv_copy_locations(copy)
         .ok_or_else(|| HintPolicyError::new("the copy source is no longer reachable"))?;
+    // kv.fetch@1.0 wants every hash from block 0 through the source's prefix; the target
+    // fetches what it lacks.
+    let block_hashes = &locations.chain()[..locations.source_prefix_blocks()];
     if let Some(incarnation) = locations.source_incarnation()
         && let KvTransferCandidateSource::CacheOwner(owner) = copy.source()
     {
@@ -121,15 +124,14 @@ fn kvcr_fetch(
             source_incarnation = incarnation,
             target_worker = copy.target().worker_id,
             cache_owner_key = %format_args!("{:032x}", u128::from_be_bytes(owner.digest())),
+            block_hashes = %serde_json::json!(block_hashes),
             "Guard cache owner selected for kv.fetch"
         );
     }
     Ok(fetch_action(
         KvSourceLocationsPayload {
             source_control_endpoint: locations.source_address().to_string(),
-            // kv.fetch@1.0 wants every hash from block 0 through the source's prefix; the target
-            // fetches what it lacks.
-            block_hashes: locations.chain()[..locations.source_prefix_blocks()].to_vec(),
+            block_hashes: block_hashes.to_vec(),
         },
         locations.source_incarnation(),
     ))
