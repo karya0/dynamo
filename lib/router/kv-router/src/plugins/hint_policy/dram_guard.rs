@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hints::KvSourceLocationsPayload;
@@ -175,13 +175,18 @@ impl GuardInventory {
 /// `namespace` is the hint-policy factory's scope; "" when the host set none.
 pub fn guard_inventory(namespace: &str, partition: RoutingPartitionRef<'_>) -> Arc<GuardInventory> {
     type Key = (String, RoutingPartitionId);
-    static INVENTORIES: OnceLock<Mutex<HashMap<Key, Arc<GuardInventory>>>> = OnceLock::new();
+    // Weak, so a namespace whose subscriber and policies are all gone (a rolled-out
+    // `DYN_NAMESPACE_WORKER_SUFFIX`) releases its inventory; dead entries are pruned on each call.
+    static INVENTORIES: OnceLock<Mutex<HashMap<Key, Weak<GuardInventory>>>> = OnceLock::new();
     let mut inventories = INVENTORIES.get_or_init(Default::default).lock();
-    Arc::clone(
-        inventories
-            .entry((namespace.to_string(), partition.into_owned()))
-            .or_default(),
-    )
+    inventories.retain(|_, inventory| inventory.strong_count() > 0);
+    let key = (namespace.to_string(), partition.into_owned());
+    if let Some(inventory) = inventories.get(&key).and_then(Weak::upgrade) {
+        return inventory;
+    }
+    let inventory = Arc::<GuardInventory>::default();
+    inventories.insert(key, Arc::downgrade(&inventory));
+    inventory
 }
 
 /// What one booking sends to and from the Guard.

@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::OnceLock,
+};
 
 use anyhow::Result;
 use tokio::sync::mpsc;
@@ -142,29 +145,31 @@ async fn run_multimodal_embedding_cache_processor(
 
 /// The net operation of every key in the backlog, in queue order: a key sits where its net
 /// operation was first queued, and moves only when that operation changes. A repeated
-/// announcement keeps its place ahead of what was queued after it.
+/// announcement keeps its place ahead of what was queued after it. One entry per distinct key
+/// is held while merging, however many times the key flips.
 fn coalesce_delta_backlog(
     first_update: MultimodalEmbeddingCacheUpdate,
     rx: &mut mpsc::Receiver<MultimodalEmbeddingCacheUpdate>,
 ) -> Vec<(String, CacheDeltaAction)> {
-    let mut ops = Vec::new();
-    let mut last = HashMap::new();
-    merge_delta(&mut ops, &mut last, first_update);
+    let mut net = HashMap::new();
+    let mut next_position = 0;
+    merge_delta(&mut net, &mut next_position, first_update);
 
     while let Ok(update) = rx.try_recv() {
-        merge_delta(&mut ops, &mut last, update);
+        merge_delta(&mut net, &mut next_position, update);
     }
 
-    ops.into_iter()
-        .enumerate()
-        .filter(|(index, (key, _))| last.get(key) == Some(index))
-        .map(|(_, op)| op)
-        .collect()
+    let mut ops: Vec<_> = net
+        .into_iter()
+        .map(|(key, (position, action))| (position, key, action))
+        .collect();
+    ops.sort_unstable_by_key(|(position, _, _)| *position);
+    ops.into_iter().map(|(_, key, action)| (key, action)).collect()
 }
 
 fn merge_delta(
-    ops: &mut Vec<(String, CacheDeltaAction)>,
-    last: &mut HashMap<String, usize>,
+    net: &mut HashMap<String, (usize, CacheDeltaAction)>,
+    next_position: &mut usize,
     update: MultimodalEmbeddingCacheUpdate,
 ) {
     let added = update
@@ -176,17 +181,25 @@ fn merge_delta(
         .into_iter()
         .map(|key| (key, CacheDeltaAction::Removed));
     for (key, action) in added.chain(removed) {
-        if last.get(&key).is_some_and(|&index| ops[index].1 == action) {
-            continue;
+        match net.entry(key) {
+            Entry::Occupied(entry) if entry.get().1 == action => {}
+            Entry::Occupied(mut entry) => {
+                entry.insert((*next_position, action));
+                *next_position += 1;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((*next_position, action));
+                *next_position += 1;
+            }
         }
-        last.insert(key.clone(), ops.len());
-        ops.push((key, action));
     }
 }
 
 /// Split a coalesced delta, in order, into updates whose keys fit in `max_key_bytes`. Each key
 /// appears in one update only, so the updates apply independently and, in order, leave a
-/// subscriber in the state the whole delta would. A delta that fits is one update.
+/// subscriber in the state the whole delta would. A delta that fits is one update. A single key
+/// that cannot fit in `max_key_bytes` on its own is rejected (logged at WARN, not published):
+/// no event could carry it under the NATS payload limit.
 fn split_delta(
     delta: Vec<(String, CacheDeltaAction)>,
     max_key_bytes: usize,
@@ -199,7 +212,15 @@ fn split_delta(
     let mut bytes = 0;
     for (key, action) in delta {
         let size = key.len() + KEY_OVERHEAD_BYTES;
-        if bytes + size > max_key_bytes && bytes > 0 {
+        if size > max_key_bytes {
+            tracing::warn!(
+                key_bytes = key.len(),
+                max_key_bytes,
+                "dropping embedding cache key larger than the event size limit"
+            );
+            continue;
+        }
+        if bytes + size > max_key_bytes {
             updates.push(std::mem::replace(
                 &mut current,
                 MultimodalEmbeddingCacheUpdate {
@@ -294,5 +315,44 @@ mod tests {
         let delta = coalesce_delta_backlog(update(&keys, &["c".to_string()]), &mut rx);
         let updates = split_delta(delta, MAX_EVENT_KEY_BYTES);
         assert_eq!(updates, [update(&keys, &["c".to_string()])]);
+    }
+
+    #[test]
+    fn a_flipping_key_is_one_operation_at_its_last_flip() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let flip = "k".to_string();
+        let other = "o".to_string();
+        tx.try_send(update(&[], &[flip.clone()])).unwrap();
+        tx.try_send(update(&[other.clone()], &[])).unwrap();
+        tx.try_send(update(&[flip.clone()], &[])).unwrap();
+        tx.try_send(update(&[], &[flip.clone()])).unwrap();
+        let delta = coalesce_delta_backlog(update(&[flip.clone()], &[]), &mut rx);
+        // flip: Added, Removed, Added, Removed -> one Removed, placed after `other`.
+        assert_eq!(
+            delta,
+            [
+                (other, CacheDeltaAction::Added),
+                (flip, CacheDeltaAction::Removed)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_larger_than_the_budget_is_rejected_at_the_boundary() {
+        let max = 100;
+        let fits = "a".repeat(max - KEY_OVERHEAD_BYTES);
+        let too_big = "b".repeat(max - KEY_OVERHEAD_BYTES + 1);
+        let delta = vec![
+            ("x".to_string(), CacheDeltaAction::Added),
+            (too_big, CacheDeltaAction::Added),
+            (fits.clone(), CacheDeltaAction::Removed),
+        ];
+        let updates = split_delta(delta, max);
+        // The exact-fit key gets its own event; the oversized one is dropped.
+        assert_eq!(
+            updates,
+            [update(&["x".to_string()], &[]), update(&[], &[fits])]
+        );
+        assert!(split_delta(vec![("c".repeat(max), CacheDeltaAction::Added)], max).is_empty());
     }
 }
