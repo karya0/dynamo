@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, io::Write, time::Duration};
+use std::{collections::HashMap, io::Write, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
 use dynamo_kv_events::{
     event::{
-        BlockIdMapping, BlockIdMappingUpdate, KvCacheEvent, KvCacheEventData, KvCacheRemoveData,
-        KvCacheStoreData, KvCacheStoredBlockData, RouterEvent,
+        BlockIdMapping, BlockIdMappingUpdate, KV_EVENT_SUBJECT, KvCacheEvent, KvCacheEventData,
+        KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData, RouterEvent,
     },
     residency::{ResidencyOwner, StorageTier},
     zmq_wire::{RawKvEvent, ZmqEventNormalizer},
@@ -21,8 +22,8 @@ use dynamo_kv_hints::{
     KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, KvSourceLocationsPayload,
 };
 use dynamo_kv_indexer::{
-    KvTransferCandidateSource, LowerTierQueryOptions, ResidencyOwnerKeyExt,
-    RouterHintSourceMetadata,
+    KvIndexerMetrics, KvRouterError, KvTransferCandidateSource, LocalKvIndexer,
+    LowerTierQueryOptions, ResidencyOwnerKeyExt, RouterHintSourceMetadata, WorkerKvQueryRequest,
 };
 use dynamo_kv_router::{config::KvRouterConfig, plugins::RouterPluginRegistry};
 use dynamo_kv_state_agent::{
@@ -41,10 +42,22 @@ use dynamo_router_protocol::{
     worker_type::WorkerType,
 };
 use dynamo_runtime::{
-    DistributedRuntime, Runtime, component::Endpoint, distributed::DistributedConfig,
+    DistributedRuntime, Runtime,
+    component::{Endpoint, StartedEndpoint},
+    discovery::{DiscoveryInstance, DiscoverySpec, EventScope},
+    distributed::DistributedConfig,
+    pipeline::{
+        AsyncEngine, AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn,
+        network::Ingress,
+    },
+    stream,
+    transports::event_plane::EventPublisher,
 };
-use dynamo_state_sync::membership::{
-    KvSourceMembershipCoordinator, kv_state_agent::RouterHintAdvertisement,
+use dynamo_state_sync::{
+    indexer::WorkerKvQueryReply,
+    membership::{
+        KvEventSource, KvSourceMembershipCoordinator, kv_state_agent::RouterHintAdvertisement,
+    },
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -74,11 +87,10 @@ struct GuardBlock {
 
 const BRIDGE_NATIVE_HASHES: [u64; 2] = [1001, 1002];
 
-fn normalized_guard_blocks() -> Result<Vec<GuardBlock>> {
+fn normalized_worker_events(worker: WorkerWithDpRank) -> Result<Vec<RouterEvent>> {
     let mut normalizer = ZmqEventNormalizer::new(BLOCK_SIZE);
     normalizer.translate_native_block_ids();
-    let worker = WorkerWithDpRank::new(WORKER_ID, 0);
-    let mut records = Vec::new();
+    let mut events = Vec::new();
     let mut native_parent = None;
     for (position, (tokens, native_hash)) in PROMPT_A
         .chunks_exact(BLOCK_SIZE as usize)
@@ -93,10 +105,28 @@ fn normalized_guard_blocks() -> Result<Vec<GuardBlock>> {
             "parent_block_hash": native_parent,
             "token_ids": tokens,
             "block_size": BLOCK_SIZE,
+            "medium": "CPU_PINNED",
         }))?;
         let event = normalizer
             .normalize(raw, position as u64, worker)
-            .context("normalizer dropped a fixture store")?;
+            .context("normalizer dropped a fixture store")?
+            .into_router_event()
+            .context("expected worker ownership")?;
+        assert_eq!(event.storage_tier, StorageTier::HostPinned);
+        events.push(event);
+        native_parent = Some(native_hash);
+    }
+    Ok(events)
+}
+
+fn normalized_guard_blocks() -> Result<Vec<GuardBlock>> {
+    let mut records = Vec::new();
+    for (position, (event, native_hash)) in
+        normalized_worker_events(WorkerWithDpRank::new(WORKER_ID, 0))?
+            .into_iter()
+            .zip(BRIDGE_NATIVE_HASHES)
+            .enumerate()
+    {
         let KvCacheEventData::Stored(store) = event.event.data else {
             anyhow::bail!("fixture event did not normalize to a store");
         };
@@ -119,7 +149,6 @@ fn normalized_guard_blocks() -> Result<Vec<GuardBlock>> {
             position: position as u32,
             mm_extra_info: None,
         });
-        native_parent = Some(native_hash);
     }
     assert_eq!(records[0].parent_hash, None);
     assert_eq!(records[1].parent_hash, Some(records[0].routing_hash));
@@ -180,6 +209,15 @@ async fn wait_for_indexed_owner(
     prompt: &[u32],
     owner: CacheOwnerId,
 ) -> Result<()> {
+    wait_for_owner(router, prompt, owner, true).await
+}
+
+async fn wait_for_owner(
+    router: &KvRouter,
+    prompt: &[u32],
+    owner: CacheOwnerId,
+    expect_prefix: bool,
+) -> Result<()> {
     let owner = ResidencyOwner::cache_owner(owner).compact_key();
     let hashes = compute_block_hash_for_seq(prompt, BLOCK_SIZE, BlockHashOptions::default());
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -194,9 +232,10 @@ async fn wait_for_indexed_owner(
                 )
                 .await?;
             if matches.kv_transfer_candidates().is_some_and(|candidates| {
-                candidates
-                    .owner_prefix_blocks
-                    .contains(&(KvTransferCandidateSource::CacheOwner(owner), hashes.len()))
+                (!expect_prefix
+                    || candidates
+                        .owner_prefix_blocks
+                        .contains(&(KvTransferCandidateSource::CacheOwner(owner), hashes.len())))
                     && candidates
                         .routing_snapshot
                         .as_ref()
@@ -208,7 +247,7 @@ async fn wait_for_indexed_owner(
         }
     })
     .await
-    .context("owner never recovered its full prefix")?
+    .with_context(|| format!("owner recovery timed out (expect full prefix: {expect_prefix})"))?
 }
 
 fn owner_event(owner: CacheOwnerId, data: KvCacheEventData) -> RouterEvent {
@@ -298,6 +337,9 @@ async fn wait_for_fetch(
                     router.free(&id).await?;
                     assert_eq!(worker, WorkerWithDpRank::new(WORKER_ID, 0));
                     last = format!("{kv_hint:?}");
+                    if expected.is_empty() && kv_hint.is_none() {
+                        return Ok(());
+                    }
                     if let Some(hint) = kv_hint {
                         assert_eq!(hint.actions.len(), 1);
                         let action = &hint.actions[0];
@@ -334,14 +376,22 @@ async fn wait_for_fetch(
 
 struct RouterFixture {
     router: KvRouter,
-    _workers: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
+    workers: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
     _policy: tempfile::NamedTempFile,
 }
 
 async fn start_router(drt: &DistributedRuntime, endpoint: &Endpoint) -> Result<RouterFixture> {
+    start_router_with_source(drt, endpoint, None).await
+}
+
+async fn start_router_with_source(
+    drt: &DistributedRuntime,
+    endpoint: &Endpoint,
+    source_worker: Option<u64>,
+) -> Result<RouterFixture> {
     let mut registry = RouterPluginRegistry::default();
     dynamo_router_policies::register(&mut registry)?;
-    // Both tests in this binary install the same built-in registry.
+    // Every router in this binary installs the same built-in registry.
     install_router_plugin_registry(registry);
     let mut policy = tempfile::NamedTempFile::new()?;
     writeln!(
@@ -355,7 +405,18 @@ async fn start_router(drt: &DistributedRuntime, endpoint: &Endpoint) -> Result<R
         KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
     )?;
     worker.set_engine_specific(KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, "aggregated")?;
-    let (workers_tx, workers) = watch::channel(HashMap::from([(WORKER_ID, worker)]));
+    let mut worker_configs = HashMap::from([(WORKER_ID, worker)]);
+    if let Some(source) = source_worker {
+        worker_configs.insert(
+            source,
+            ModelRuntimeConfig {
+                enable_local_indexer: true,
+                kv_event_publishing_enabled: Some(true),
+                ..Default::default()
+            },
+        );
+    }
+    let (workers_tx, workers) = watch::channel(worker_configs);
     let membership =
         KvSourceMembershipCoordinator::start(endpoint.id(), workers.clone(), drt.discovery())
             .subscribe();
@@ -384,7 +445,7 @@ async fn start_router(drt: &DistributedRuntime, endpoint: &Endpoint) -> Result<R
     .await?;
     Ok(RouterFixture {
         router,
-        _workers: workers_tx,
+        workers: workers_tx,
         _policy: policy,
     })
 }
@@ -455,6 +516,16 @@ async fn fetch_after_guard_metadata_roundtrip() -> Result<()> {
 async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
     let runtime = Runtime::from_current()?;
     let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
+    // The TCP server is process-wide and must outlive both scenarios.
+    verify_standalone_owners(&drt)
+        .await
+        .context("full-metadata owner lifecycle")?;
+    verify_residency_only(&drt)
+        .await
+        .context("native-hash-only owner lifecycle")
+}
+
+async fn verify_standalone_owners(drt: &DistributedRuntime) -> Result<()> {
     let namespace = drt.namespace("standalone-owner-test")?;
     let endpoint = namespace.component("worker")?.endpoint("generate");
     let a_id = owner_id(4);
@@ -482,7 +553,7 @@ async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
         .await?;
     b.publish(prefix_event(b_id, &PROMPT_B, [101, 103], [2001, 2003]))
         .await?;
-    let fixture = start_router(&drt, &endpoint).await?;
+    let fixture = start_router(drt, &endpoint).await?;
     let router = &fixture.router;
 
     wait_for_fetch(router, &PROMPT_A, &[(GUARD_A, &[1001, 1002])]).await?;
@@ -557,5 +628,219 @@ async fn standalone_owners_recover_and_fetch_independently() -> Result<()> {
     prefill.shutdown().await?;
     restarted.shutdown().await?;
     b.shutdown().await?;
+    Ok(())
+}
+
+const SOURCE_WORKER: WorkerWithDpRank = WorkerWithDpRank {
+    worker_id: 8,
+    dp_rank: 0,
+};
+
+struct WorkerRecovery(Arc<LocalKvIndexer>);
+
+#[async_trait]
+impl AsyncEngine<SingleIn<WorkerKvQueryRequest>, ManyOut<WorkerKvQueryReply>, anyhow::Error>
+    for WorkerRecovery
+{
+    async fn generate(
+        &self,
+        request: SingleIn<WorkerKvQueryRequest>,
+    ) -> Result<ManyOut<WorkerKvQueryReply>> {
+        let (request, ctx) = request.into_parts();
+        assert_eq!(request.worker_id, SOURCE_WORKER.worker_id);
+        assert_eq!(request.dp_rank, SOURCE_WORKER.dp_rank);
+        let response = self
+            .0
+            .get_events_in_id_range(request.start_event_id, request.end_event_id)
+            .await;
+        Ok(ResponseStream::new(
+            Box::pin(stream::iter([WorkerKvQueryReply(response)])),
+            ctx.context(),
+        ))
+    }
+}
+
+async fn start_source_worker(
+    drt: &DistributedRuntime,
+    serving: &Endpoint,
+) -> Result<(StartedEndpoint, DiscoveryInstance, EventPublisher)> {
+    let local = Arc::new(LocalKvIndexer::new(
+        drt.child_token(),
+        BLOCK_SIZE,
+        Arc::new(KvIndexerMetrics::new_unregistered()),
+        16,
+    ));
+    // The source retains a real worker-local index and serves its recovery protocol.
+    // The test supplies the source events as a vLLM publisher would.
+    for event in normalized_worker_events(SOURCE_WORKER)? {
+        local.apply_event_with_buffer(event).await?;
+    }
+    local.flush_and_wait().await?;
+    let recovery = serving
+        .component()
+        .endpoint("residency_worker_recovery")
+        .endpoint_builder()
+        .handler(Ingress::for_engine(Arc::new(WorkerRecovery(local)))?)
+        .graceful_shutdown(true)
+        .start_with_registration()
+        .await?;
+    let publisher = EventPublisher::for_endpoint_id(drt, &serving.id(), KV_EVENT_SUBJECT).await?;
+    let source = KvEventSource {
+        kv_state_endpoint: serving.id(),
+        worker: SOURCE_WORKER,
+        publisher_id: publisher.publisher_id(),
+        recovery_target: Some(recovery.instance().clone()),
+    };
+    let ad = drt
+        .discovery()
+        .register(DiscoverySpec::EventSource {
+            scope: EventScope::Endpoint {
+                endpoint: serving.id(),
+            },
+            topic: KV_EVENT_SUBJECT.to_owned(),
+            publisher_id: source.publisher_id,
+            metadata: serde_json::to_value(source)?,
+        })
+        .await?;
+    Ok((recovery, ad, publisher))
+}
+
+async fn wait_for_source_worker(router: &KvRouter, present: bool) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let events = router.dump_events().await?;
+            let source_events = events
+                .iter()
+                .filter(|event| event.worker_id == SOURCE_WORKER.worker_id);
+            let expected = if present {
+                BRIDGE_NATIVE_HASHES.into_iter().all(|hash| {
+                    source_events.clone().any(|event| {
+                        event.block_id_mapping.as_ref().is_some_and(|mapping| {
+                            mapping.stored.iter().any(|alias| alias.native.0 == hash)
+                        })
+                    })
+                })
+            } else {
+                source_events.count() == 0
+            };
+            if expected {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("source worker residency presence never reached {present}"))?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuardReceipt {
+    added: Vec<ExternalSequenceBlockHash>,
+    removed: Vec<ExternalSequenceBlockHash>,
+}
+
+async fn verify_residency_only(drt: &DistributedRuntime) -> Result<()> {
+    let receipt = match std::env::var_os("DYNAMO_OWNER_RESIDENCY_IN") {
+        Some(path) => serde_json::from_reader(std::fs::File::open(path)?)?,
+        None => GuardReceipt {
+            added: BRIDGE_NATIVE_HASHES.map(ExternalSequenceBlockHash).to_vec(),
+            removed: vec![ExternalSequenceBlockHash(BRIDGE_NATIVE_HASHES[1])],
+        },
+    };
+    let namespace = drt.namespace("residency-only")?;
+    let endpoint = namespace.component("worker")?.endpoint("generate");
+    let id = owner_id(4);
+    let source = ResidencyOwner::worker(SOURCE_WORKER);
+    let guard = start_owner(
+        namespace.component("guard")?.endpoint("owner"),
+        &endpoint,
+        id,
+        GUARD_A,
+        "aggregated",
+    )
+    .await?;
+    let (recovery, ad, publisher) = start_source_worker(drt, &endpoint).await?;
+
+    // Only the source recovery service knows the prefix metadata. The Guard
+    // receipt carries just the native hashes. Reannouncement is explicit here;
+    // the source metadata is recovered by each new router through Dynamo.
+    let first = start_router_with_source(drt, &endpoint, Some(SOURCE_WORKER.worker_id)).await?;
+    wait_for_source_worker(&first.router, true).await?;
+    wait_for_owner(&first.router, &PROMPT_A, id, false).await?;
+    first
+        .router
+        .indexer()
+        .add_cache_owner_residency(source, id, &receipt.added)
+        .await?;
+    wait_for_indexed_owner(&first.router, &PROMPT_A, id).await?;
+    drop(first);
+
+    let fresh = start_router_with_source(drt, &endpoint, Some(SOURCE_WORKER.worker_id)).await?;
+    wait_for_source_worker(&fresh.router, true).await?;
+    wait_for_owner(&fresh.router, &PROMPT_A, id, false).await?;
+    assert!(
+        fresh
+            .router
+            .dump_events()
+            .await?
+            .iter()
+            .all(|event| event.state_source != Some(id))
+    );
+    // Completion hashes are a set. Reconstruct the chain from the source even
+    // when settlement presents the suffix first.
+    let reannounced = receipt.added.iter().rev().copied().collect::<Vec<_>>();
+    fresh
+        .router
+        .indexer()
+        .add_cache_owner_residency(source, id, &reannounced)
+        .await?;
+    wait_for_indexed_owner(&fresh.router, &PROMPT_A, id).await?;
+
+    fresh.workers.send_modify(|workers| {
+        workers.remove(&SOURCE_WORKER.worker_id);
+    });
+    drt.discovery().unregister(ad).await?;
+    recovery.shutdown().await?;
+    drop(publisher);
+    wait_for_source_worker(&fresh.router, false).await?;
+    wait_for_fetch(
+        &fresh.router,
+        &PROMPT_A,
+        &[(GUARD_A, &BRIDGE_NATIVE_HASHES)],
+    )
+    .await?;
+    fresh
+        .router
+        .indexer()
+        .remove_cache_owner_residency(id, &receipt.removed)
+        .await?;
+    wait_for_fetch(
+        &fresh.router,
+        &PROMPT_A,
+        &[(GUARD_A, &BRIDGE_NATIVE_HASHES[..1])],
+    )
+    .await?;
+    drop(fresh);
+
+    let cold = start_router(drt, &endpoint).await?;
+    let still_resident = receipt
+        .added
+        .into_iter()
+        .filter(|hash| !receipt.removed.contains(hash))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        still_resident,
+        [ExternalSequenceBlockHash(BRIDGE_NATIVE_HASHES[0])]
+    );
+    assert!(matches!(
+        cold.router
+            .indexer()
+            .add_cache_owner_residency(source, id, &still_resident)
+            .await,
+        Err(KvRouterError::BlockNotFound)
+    ));
+    wait_for_fetch(&cold.router, &PROMPT_A, &[]).await?;
+    guard.shutdown().await?;
     Ok(())
 }
