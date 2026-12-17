@@ -17,6 +17,7 @@ use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::pipeline::ModeSelectors;
 use dynamo_scheduler::host::{IndexRegistry, KvEventIngress};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -156,13 +157,33 @@ impl RuntimeIngress {
         owner: CacheOwnerId,
         snapshot: GuardResidencySnapshot,
     ) -> Result<()> {
+        self.submit_guard_snapshot(owner, snapshot, None).await
+    }
+
+    /// Apply a trusted file cut only while its original freshness window lasts.
+    pub async fn apply_fresh_guard_residency_snapshot(
+        &self,
+        owner: CacheOwnerId,
+        snapshot: GuardResidencySnapshot,
+        fresh_until: Instant,
+    ) -> Result<()> {
+        self.submit_guard_snapshot(owner, snapshot, Some(fresh_until))
+            .await
+    }
+
+    async fn submit_guard_snapshot(
+        &self,
+        owner: CacheOwnerId,
+        snapshot: GuardResidencySnapshot,
+        fresh_until: Option<Instant>,
+    ) -> Result<()> {
         let ingress = self
             .subscription
             .lock()
             .as_ref()
             .and_then(|subscription| subscription.guard_ingress.clone())
             .ok_or_else(|| anyhow::anyhow!("Guard snapshots require local V2 KV event ingress"))?;
-        ingress.submit(owner, snapshot).await
+        ingress.submit(owner, snapshot, fresh_until).await
     }
 
     #[cfg(any(test, feature = "testing"))]

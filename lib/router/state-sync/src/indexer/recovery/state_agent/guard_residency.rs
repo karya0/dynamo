@@ -56,6 +56,7 @@ pub(in crate::indexer) struct GuardResidencyCommand {
     sequence: u64,
     prefixes: Vec<Prefix>,
     deadline: Instant,
+    fresh_until: Option<Instant>,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -79,6 +80,7 @@ impl GuardResidencyIngress {
         &self,
         owner: CacheOwnerId,
         snapshot: GuardResidencySnapshot,
+        fresh_until: Option<Instant>,
     ) -> Result<()> {
         let deadline = Instant::now() + LEASE;
         let publisher = snapshot
@@ -125,6 +127,7 @@ impl GuardResidencyIngress {
                 sequence: snapshot.sequence,
                 prefixes,
                 deadline,
+                fresh_until,
                 reply,
             })
             .await
@@ -170,7 +173,7 @@ mod tests {
         };
         let result = tokio::select! {
             _ = commands.recv() => panic!("another domain entered the Guard queue"),
-            result = ingress.submit(owner, snapshot) => result,
+            result = ingress.submit(owner, snapshot, None) => result,
         };
         assert!(
             result
@@ -268,11 +271,21 @@ impl GuardResidencies {
             sequence,
             prefixes,
             deadline,
+            fresh_until,
             reply,
         } = command;
         let result = self
             .apply_snapshot(
-                owner, publisher, sequence, prefixes, deadline, indexer, runtime, fence, withdrawn,
+                owner,
+                publisher,
+                sequence,
+                prefixes,
+                deadline,
+                fresh_until,
+                indexer,
+                runtime,
+                fence,
+                withdrawn,
             )
             .await;
         let _ = reply.send(result);
@@ -286,6 +299,7 @@ impl GuardResidencies {
         sequence: u64,
         mut prefixes: Vec<Prefix>,
         deadline: Instant,
+        fresh_until: Option<Instant>,
         indexer: &Indexer,
         runtime: &HashMap<CacheOwnerId, OwnerRuntime>,
         fence: &SharedFence,
@@ -312,8 +326,10 @@ impl GuardResidencies {
                 && target_ingest.recovered_cursor == 0,
             "Guard snapshot requires a ready, empty V2 event source"
         );
+        let admission_deadline =
+            fresh_until.map_or(deadline, |fresh_until| fresh_until.min(deadline));
         ensure!(
-            deadline > Instant::now(),
+            admission_deadline > Instant::now(),
             "Guard snapshot expired before admission"
         );
         ensure!(
@@ -385,6 +401,10 @@ impl GuardResidencies {
             projection.revision(&owner) == target.revision,
             "Guard publisher was withdrawn during admission"
         );
+        ensure!(
+            admission_deadline > Instant::now(),
+            "Guard snapshot expired before admission"
+        );
         prefixes.retain(|prefix| {
             let source = prefix.origin.0;
             runtime[&source].revision == projection.revision(&source)
@@ -431,7 +451,9 @@ impl GuardResidencies {
             }
             {
                 let projection = fence.lock().await;
-                if projection.revision(&owner) != target.revision || deadline <= Instant::now() {
+                if projection.revision(&owner) != target.revision
+                    || admission_deadline <= Instant::now()
+                {
                     break;
                 }
                 if projection.revision(&source) != source_state.revision {
@@ -476,7 +498,9 @@ impl GuardResidencies {
         }
 
         state.sequence = sequence;
-        if deadline <= Instant::now() {
+        let mut projection = fence.lock().await;
+        if admission_deadline <= Instant::now() {
+            drop(projection);
             clear_cache_owner(indexer, owner, 0)
                 .await
                 .inspect_err(|_| {
@@ -485,8 +509,8 @@ impl GuardResidencies {
                 })?;
             state.deadline = None;
             state.admitted.clear();
+            projection = fence.lock().await;
         }
-        let mut projection = fence.lock().await;
         if projection.revision(&owner) == target.revision
             && let Some(published) = published
         {

@@ -2609,6 +2609,56 @@ mod tests {
         }))
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn guard_cut_expired_while_queued_does_not_restore_lease() {
+        let guard = owner(4);
+        let (_, indexer) = test_indexer();
+        let ingest = bound_ingest(guard, 41, None, None);
+        let runtime = HashMap::from([(
+            guard,
+            OwnerRuntime {
+                publisher_id: Some(41),
+                ingest: Some(ingest.clone()),
+                attachment_generation: None,
+                last_worker: None,
+                ready: false,
+                attached_worker: None,
+                router_hint_source: None,
+                hint_ready: true,
+                revision: OwnerRevision::default(),
+            },
+        )]);
+        let fence = Arc::new(Mutex::new(ProjectionFence::default()));
+        let (withdrawn, _) = mpsc::unbounded_channel();
+        let (ingress, mut commands) =
+            GuardResidencyIngress::channel(EndpointId::from("test/worker/generate"));
+        let mut guards = GuardResidencies::default();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reply = tokio::spawn(async move {
+            ingress
+                .submit(
+                    guard,
+                    guard_residency::GuardResidencySnapshot {
+                        guard_incarnation: "41".into(),
+                        sequence: 1,
+                        sources: vec![],
+                    },
+                    Some(deadline),
+                )
+                .await
+        });
+        let command = commands.recv().await.unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        guards
+            .apply(command, &indexer, &runtime, &fence, &withdrawn)
+            .await;
+
+        let error = reply.await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "Guard snapshot expired before admission");
+        assert!(guards.next_expiry().is_none());
+        assert!(!ingest.lock().await.guard_snapshot);
+    }
+
     fn live_ingest(
         indexer: Indexer,
         ingests: &[&SharedIngest],

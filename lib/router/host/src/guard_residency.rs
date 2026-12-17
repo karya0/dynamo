@@ -22,7 +22,11 @@ use dynamo_state_sync::{
     membership::kv_state_agent::RouterHintAdvertisement,
 };
 use serde::Deserialize;
-use tokio::{fs::File, io::AsyncReadExt, time::MissedTickBehavior};
+use tokio::{
+    fs::File,
+    io::AsyncReadExt,
+    time::{Instant, MissedTickBehavior},
+};
 
 const CONFIG_ENV: &str = "DYN_GUARD_RESIDENCY_CONFIG";
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -107,7 +111,8 @@ pub(crate) fn start(
                 _ = interval.tick() => {},
             }
             let result: Result<()> = async {
-                let Some(mut cut) = read_cut(&config.snapshot_path, started).await? else {
+                let Some((mut cut, fresh_until)) = read_cut(&config.snapshot_path, started).await?
+                else {
                     return Ok(());
                 };
                 if owner.is_none() {
@@ -157,7 +162,7 @@ pub(crate) fn start(
                     cut.guard_incarnation.clone_from(publisher);
                     let sequence = cut.sequence;
                     ingress
-                        .apply_guard_residency_snapshot(owner_id, cut)
+                        .apply_fresh_guard_residency_snapshot(owner_id, cut, fresh_until)
                         .await?;
                     applied_sequence = sequence;
                 }
@@ -207,7 +212,10 @@ async fn read_limited(file: File, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn read_cut(path: &Path, started: SystemTime) -> Result<Option<GuardResidencySnapshot>> {
+async fn read_cut(
+    path: &Path,
+    started: SystemTime,
+) -> Result<Option<(GuardResidencySnapshot, Instant)>> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) => ensure!(metadata.is_file(), "Guard snapshot must be a regular file"),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -219,7 +227,12 @@ async fn read_cut(path: &Path, started: SystemTime) -> Result<Option<GuardReside
     let metadata = file.metadata().await?;
     ensure!(metadata.is_file(), "Guard snapshot must be a regular file");
     let modified = metadata.modified()?;
-    if modified <= started || modified.elapsed()? > MAX_CUT_AGE {
+    let observed = Instant::now();
+    let Some(remaining) = MAX_CUT_AGE.checked_sub(modified.elapsed()?) else {
+        return Ok(None);
+    };
+    let fresh_until = observed + remaining;
+    if modified <= started || fresh_until <= Instant::now() {
         return Ok(None);
     }
     ensure!(
@@ -239,7 +252,7 @@ async fn read_cut(path: &Path, started: SystemTime) -> Result<Option<GuardReside
                 .all(|byte| { byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' }),
         "invalid physical Guard identity or sequence"
     );
-    Ok(Some(cut))
+    Ok((fresh_until > Instant::now()).then_some((cut, fresh_until)))
 }
 
 #[cfg(test)]
@@ -279,7 +292,7 @@ mod tests {
         )
         .await?;
         tokio::fs::rename(&next, &path).await?;
-        let cut = read_cut(&path, now).await?.context("fresh cut missing")?;
+        let (cut, _) = read_cut(&path, now).await?.context("fresh cut missing")?;
         assert_eq!(cut.guard_incarnation, "current");
         assert_eq!(cut.sequence, 1);
         let mut candidate = None;
