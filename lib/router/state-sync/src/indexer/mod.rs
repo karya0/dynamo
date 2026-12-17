@@ -44,8 +44,9 @@ pub use recovery::WorkerQueryHealthSnapshot;
 #[cfg(any(test, feature = "testing"))]
 pub use recovery::WorkerQueryTransport;
 pub use recovery::{
-    DEFAULT_RECOVERY_ATTEMPT_TIMEOUT, RecoveryResetReason, RecoverySupervisor, RecoveryTarget,
-    TargetFaultDisposition, start_target_subscriber,
+    DEFAULT_RECOVERY_ATTEMPT_TIMEOUT, GuardResidencyPrefix, GuardResidencySnapshot,
+    RecoveryResetReason, RecoverySupervisor, RecoveryTarget, TargetFaultDisposition,
+    start_target_subscriber,
 };
 pub(crate) use recovery::{KvEventSubscriptionHandle, start_subscriber};
 

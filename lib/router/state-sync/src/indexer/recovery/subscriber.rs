@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     IndexerRecoveryTarget, RecoveryTarget, broker_zmq::run_broker_zmq_supervisor,
-    direct_zmq::run_direct_zmq_supervisor, source_health, start_state_agent_router, wait_for_retry,
+    direct_zmq::run_direct_zmq_supervisor, source_health, start_state_agent_router,
+    state_agent::guard_residency::GuardResidencyIngress, wait_for_retry,
     worker_query::WorkerQueryClient,
 };
 use crate::{
@@ -358,6 +359,7 @@ pub(crate) struct KvEventSubscriptionHandle {
     completions: Vec<oneshot::Receiver<()>>,
     runtime: tokio::runtime::Handle,
     task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+    pub(in crate::indexer) guard_ingress: Option<GuardResidencyIngress>,
 }
 
 impl KvEventSubscriptionHandle {
@@ -418,8 +420,11 @@ pub async fn start_subscriber(
         cancel.child_token(),
     )
     .await;
-    let (membership_watch, state_completion) = match state_router {
-        Ok(state_router) => state_router.into_parts(),
+    let (membership_watch, state_completion, guard_ingress) = match state_router {
+        Ok(state_router) => {
+            let (membership, completion, ingress) = state_router.into_parts();
+            (membership, completion, Some(ingress))
+        }
         Err(error) => {
             tracing::warn!(
                 %error,
@@ -431,7 +436,7 @@ pub async fn start_subscriber(
                 task_cancel.cancelled().await;
                 let _ = completion_tx.send(());
             });
-            (membership_watch, completion_rx)
+            (membership_watch, completion_rx, None)
         }
     };
     let client = WorkerQueryClient::spawn(
@@ -480,6 +485,7 @@ pub async fn start_subscriber(
             completions: vec![completion_rx, health_completion, state_completion],
             runtime,
             task_guard: None,
+            guard_ingress,
         });
     }
 
@@ -516,6 +522,7 @@ pub async fn start_subscriber(
             completions: vec![completion_rx, health_completion, state_completion],
             runtime,
             task_guard: None,
+            guard_ingress,
         });
     }
 
@@ -551,6 +558,7 @@ pub async fn start_subscriber(
         completions: vec![completion_rx, health_completion, state_completion],
         runtime,
         task_guard: None,
+        guard_ingress,
     })
 }
 
@@ -717,6 +725,7 @@ mod tests {
             completions,
             runtime: tokio::runtime::Handle::current(),
             task_guard: None,
+            guard_ingress: None,
         };
 
         tokio::time::timeout(Duration::from_secs(1), handle.shutdown())
@@ -740,6 +749,7 @@ mod tests {
             completions: vec![completion_rx],
             runtime: tokio::runtime::Handle::current(),
             task_guard: None,
+            guard_ingress: None,
         };
         handle.set_task_guard(teardown.clone());
         drop(teardown);

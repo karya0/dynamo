@@ -12,7 +12,7 @@ use anyhow::Result;
 use dynamo_kv_indexer::host::SessionPrefixIndexer;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
-use dynamo_router_protocol::identity::RoutingPartitionId;
+use dynamo_router_protocol::identity::{CacheOwnerId, RoutingPartitionId};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::pipeline::ModeSelectors;
@@ -20,8 +20,8 @@ use dynamo_scheduler::host::{IndexRegistry, KvEventIngress};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Indexer, KvEventSourceRequirement, KvEventSubscriptionHandle, ServedIndexerMode,
-    ensure_served_indexer_service, start_subscriber,
+    GuardResidencySnapshot, Indexer, KvEventSourceRequirement, KvEventSubscriptionHandle,
+    ServedIndexerMode, ensure_served_indexer_service, start_subscriber,
 };
 use crate::membership::KvSourceMembershipWatch;
 
@@ -138,6 +138,22 @@ impl RuntimeIngress {
 
     pub fn indexer(&self) -> &Indexer {
         &self.indexer
+    }
+
+    /// Applies an inventory cut from a Guard bound to this router partition.
+    /// The caller must authenticate the snapshot source before submitting it.
+    pub async fn apply_guard_residency_snapshot(
+        &self,
+        owner: CacheOwnerId,
+        snapshot: GuardResidencySnapshot,
+    ) -> Result<()> {
+        let ingress = self
+            .subscription
+            .lock()
+            .as_ref()
+            .and_then(|subscription| subscription.guard_ingress.clone())
+            .ok_or_else(|| anyhow::anyhow!("Guard snapshots require local V2 KV event ingress"))?;
+        ingress.submit(owner, snapshot).await
     }
 
     #[cfg(any(test, feature = "testing"))]

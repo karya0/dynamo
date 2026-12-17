@@ -39,7 +39,7 @@ use dynamo_kv_router::plugins::worker_selection::{
     WorkerInfo, WorkerInputs, WorkerSelectionPolicyContext, WorkerSelectionPolicyFactory,
 };
 use dynamo_kv_router::tracking_hash::tracking_hash_context;
-use dynamo_router_protocol::identity::{DEFAULT_ROUTING_GROUP, RoutingPartitionRef};
+use dynamo_router_protocol::identity::{CacheOwnerId, DEFAULT_ROUTING_GROUP, RoutingPartitionRef};
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_runtime::{
     CancellationToken,
@@ -1275,6 +1275,19 @@ impl KvRouter {
 
     pub fn indexer(&self) -> &Indexer {
         &self.indexer
+    }
+
+    /// Applies a trusted standalone Guard inventory cut outside the request path.
+    pub async fn apply_guard_residency_snapshot(
+        &self,
+        owner: CacheOwnerId,
+        snapshot: indexer::GuardResidencySnapshot,
+    ) -> Result<()> {
+        self.ingress
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Guard snapshots require local KV ingress"))?
+            .apply_guard_residency_snapshot(owner, snapshot)
+            .await
     }
 
     pub fn kv_router_config(&self) -> &KvRouterConfig {
