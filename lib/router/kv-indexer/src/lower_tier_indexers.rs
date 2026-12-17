@@ -1312,6 +1312,7 @@ mod tests {
                         owner,
                         RouterHintSourceMetadata {
                             source_control_endpoint: "tcp://source:9000".to_string(),
+                            source_incarnation: None,
                             worker_type: "prefill".to_string(),
                             topology_domains: HashMap::new(),
                         },
@@ -1452,6 +1453,7 @@ mod tests {
                     owner,
                     RouterHintSourceMetadata {
                         source_control_endpoint: "tcp://source:9000".to_string(),
+                        source_incarnation: None,
                         worker_type: "prefill".to_string(),
                         topology_domains: HashMap::new(),
                     },

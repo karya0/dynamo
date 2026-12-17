@@ -197,6 +197,7 @@ async fn start_owner(
             router_hint_source: RouterHintAdvertisement::new(
                 Some(RouterHintSourceMetadata {
                     source_control_endpoint: control.to_owned(),
+                    source_incarnation: None,
                     worker_type: worker_type.to_owned(),
                     topology_domains: HashMap::new(),
                 }),

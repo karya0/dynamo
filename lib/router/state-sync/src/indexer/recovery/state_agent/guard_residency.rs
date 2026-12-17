@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use dynamo_kv_events::residency::ResidencyOwner;
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_router_protocol::identity::CacheOwnerId;
+use dynamo_runtime::protocols::EndpointId;
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -59,12 +60,19 @@ pub(in crate::indexer) struct GuardResidencyCommand {
 }
 
 #[derive(Clone)]
-pub(in crate::indexer) struct GuardResidencyIngress(mpsc::Sender<GuardResidencyCommand>);
+pub(in crate::indexer) struct GuardResidencyIngress {
+    endpoint: EndpointId,
+    commands: mpsc::Sender<GuardResidencyCommand>,
+}
 
 impl GuardResidencyIngress {
-    pub(super) fn channel() -> (Self, mpsc::Receiver<GuardResidencyCommand>) {
-        let (tx, rx) = mpsc::channel(16);
-        (Self(tx), rx)
+    pub(super) fn channel(endpoint: EndpointId) -> (Self, mpsc::Receiver<GuardResidencyCommand>) {
+        let (commands, rx) = mpsc::channel(16);
+        (Self { endpoint, commands }, rx)
+    }
+
+    pub(in crate::indexer) fn endpoint(&self) -> &EndpointId {
+        &self.endpoint
     }
 
     pub(in crate::indexer) async fn submit(
@@ -110,7 +118,7 @@ impl GuardResidencyIngress {
             }
         }
         let (reply, response) = oneshot::channel();
-        self.0
+        self.commands
             .send(GuardResidencyCommand {
                 owner,
                 publisher,
@@ -137,6 +145,42 @@ struct AdmittedSnapshot {
 
 #[derive(Default)]
 pub(super) struct GuardResidencies(HashMap<CacheOwnerId, AdmittedSnapshot>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn guard_rejects_another_indexer_domain_before_queueing() {
+        let owner: CacheOwnerId =
+            "11111111111111111111111111111111:22222222222222222222222222222222/0000000000000003/44444444444444444444444444444444"
+                .parse()
+                .unwrap();
+        let source_id = "33333333333333333333333333333333:22222222222222222222222222222222/0000000000000003/55555555555555555555555555555555";
+        let (ingress, mut commands) =
+            GuardResidencyIngress::channel(EndpointId::from("test/worker/generate"));
+        let snapshot = GuardResidencySnapshot {
+            guard_incarnation: "15".into(),
+            sequence: 1,
+            sources: vec![GuardResidencyPrefix {
+                source_id: source_id.into(),
+                source_incarnation: "10".into(),
+                hashes: vec![ExternalSequenceBlockHash(7)],
+            }],
+        };
+        let result = tokio::select! {
+            _ = commands.recv() => panic!("another domain entered the Guard queue"),
+            result = ingress.submit(owner, snapshot) => result,
+        };
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("same indexer domain")
+        );
+        assert!(commands.try_recv().is_err());
+    }
+}
 
 impl GuardResidencies {
     pub(super) fn next_expiry(&self) -> Option<Instant> {

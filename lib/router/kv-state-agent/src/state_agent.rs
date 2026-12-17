@@ -1000,6 +1000,12 @@ impl KvStateAgent {
                 return Err(error).context("failed to advertise persistent state source");
             }
         };
+        tracing::debug!(
+            cache_owner = %identity.cache_owner_id,
+            publisher_id,
+            kv_state_endpoint = %config.kv_state_endpoint,
+            "KV state source advertised"
+        );
 
         let persistent_source = Arc::new(Mutex::new(Some(persistent_source)));
         let attachment_source = Arc::new(Mutex::new(None));
@@ -1396,9 +1402,7 @@ impl StandaloneCacheOwner {
                 kv_state_endpoint: config.kv_state_endpoint,
                 slot: config.slot,
                 kv_block_size: config.kv_block_size,
-                // Use the existing owned-residency discriminator for V2 discovery.
-                // This source accepts normalized events and never starts a raw listener.
-                ingress_protocol: KvStateIngressProtocol::VllmResidencyV1,
+                ingress_protocol: KvStateIngressProtocol::StandaloneResidencyV1,
                 process_local_inventory: false,
                 sockets: KvStateAgentSockets::default(),
             },

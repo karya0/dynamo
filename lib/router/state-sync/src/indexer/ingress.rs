@@ -140,6 +140,15 @@ impl RuntimeIngress {
         &self.indexer
     }
 
+    /// The scope this router watches for local V2 cache owners.
+    pub fn guard_residency_endpoint(&self) -> Option<dynamo_runtime::protocols::EndpointId> {
+        self.subscription
+            .lock()
+            .as_ref()
+            .and_then(|subscription| subscription.guard_ingress.as_ref())
+            .map(|ingress| ingress.endpoint().clone())
+    }
+
     /// Applies an inventory cut from a Guard bound to this router partition.
     /// The caller must authenticate the snapshot source before submitting it.
     pub async fn apply_guard_residency_snapshot(

@@ -626,7 +626,7 @@ pub(crate) async fn start_state_agent_router(
     let (completion_tx, completion_rx) = oneshot::channel();
     let fence = SharedFence::default();
     let (fenced_tx, fenced_rx) = mpsc::unbounded_channel();
-    let (guard_ingress, guard_rx) = GuardResidencyIngress::channel();
+    let (guard_ingress, guard_rx) = GuardResidencyIngress::channel(endpoint.clone());
     start_observation_fence(
         component.clone(),
         indexer.clone(),
@@ -2911,6 +2911,7 @@ mod tests {
                 attached_worker: Some(worker),
                 router_hint_source: Some(RouterHintSourceMetadata {
                     source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
+                    source_incarnation: None,
                     worker_type: "prefill".to_string(),
                     topology_domains: Default::default(),
                 }),

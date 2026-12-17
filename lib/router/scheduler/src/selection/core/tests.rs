@@ -894,6 +894,7 @@ async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
             cache_owner(id as u8),
             RouterHintSourceMetadata {
                 source_control_endpoint: format!("tcp://source-{id}:9000"),
+                source_incarnation: None,
                 worker_type: "decode".to_string(),
                 topology_domains: HashMap::new(),
             },
@@ -4418,6 +4419,7 @@ fn hint_resolves_a_persistent_cache_owner_over_a_state_agent_worker() {
             owner,
             RouterHintSourceMetadata {
                 source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
+                source_incarnation: None,
                 worker_type: "prefill".to_string(),
                 topology_domains: Default::default(),
             },
@@ -4587,6 +4589,7 @@ fn cache_owner_island_is_published_or_taken_from_its_attached_worker() {
     };
     let metadata = |endpoint: &str, island: Option<&str>| RouterHintSourceMetadata {
         source_control_endpoint: endpoint.to_string(),
+        source_incarnation: None,
         worker_type: "prefill".to_string(),
         topology_domains: island
             .map(|island| (ISLAND_DOMAIN.to_string(), island.to_string()))
