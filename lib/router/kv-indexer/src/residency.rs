@@ -147,6 +147,9 @@ impl ResidencyProjection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterHintSourceMetadata {
     pub source_control_endpoint: String,
+    /// Physical incarnation required by an opt-in fenced source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_incarnation: Option<String>,
     pub worker_type: String,
     /// Topology labels of the cache, like a worker's `topology_domains`. Hint
     /// targets with a `kv_transfer_domain` only fetch from the same island.

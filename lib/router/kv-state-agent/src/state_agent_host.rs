@@ -1166,6 +1166,7 @@ mod tests {
         upgraded.router_hint_source = RouterHintAdvertisement::new(
             Some(RouterHintSourceMetadata {
                 source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
+                source_incarnation: None,
                 worker_type: "prefill".to_string(),
                 topology_domains: Default::default(),
             }),
@@ -1210,6 +1211,7 @@ mod tests {
             RouterHintAdvertisement::new(
                 Some(RouterHintSourceMetadata {
                     source_control_endpoint: format!("tcp://{host}:23280"),
+                    source_incarnation: None,
                     worker_type: "aggregated".to_string(),
                     topology_domains: Default::default(),
                 }),

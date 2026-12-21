@@ -69,6 +69,7 @@ pub(crate) fn routing_snapshot(
                 owner,
                 RouterHintSourceMetadata {
                     source_control_endpoint: format!("tcp://worker-{}:9000", worker.worker_id),
+                    source_incarnation: None,
                     worker_type: "decode".to_string(),
                     topology_domains: Default::default(),
                 },

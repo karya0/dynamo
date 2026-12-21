@@ -185,6 +185,7 @@ impl KvCopySource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvCopyLocations<'a> {
     source_address: String,
+    source_incarnation: Option<String>,
     chain: Cow<'a, [ExternalSequenceBlockHash]>,
     local_prefix_blocks: usize,
     source_prefix_blocks: usize,
@@ -195,6 +196,10 @@ impl<'a> KvCopyLocations<'a> {
     /// snapshots. Never empty.
     pub fn source_address(&self) -> &str {
         &self.source_address
+    }
+
+    pub fn source_incarnation(&self) -> Option<&str> {
+        self.source_incarnation.as_deref()
     }
 
     /// The request's root-aligned block hashes: `chain()[i]` is request block `i`. It covers at
@@ -229,20 +234,25 @@ pub(crate) fn kv_copy_locations<'a, C: WorkerConfigLike>(
     copy: &KvCopySource,
 ) -> Option<KvCopyLocations<'a>> {
     let choice = copy.choice;
-    let source_address = match choice.source {
-        KvTransferCandidateSource::Worker(worker) => {
+    let (source_address, source_incarnation) = match choice.source {
+        KvTransferCandidateSource::Worker(worker) => (
             workers
                 .get(&worker.worker_id)?
                 .kv_hint_transfer_metadata_for_dp_rank(worker.dp_rank)?
-                .source_control_endpoint?
+                .source_control_endpoint?,
+            None,
+        ),
+        KvTransferCandidateSource::CacheOwner(owner) => {
+            let source = &candidates
+                .routing_snapshot
+                .as_ref()?
+                .router_hint_source(owner)?
+                .metadata;
+            (
+                &*source.source_control_endpoint,
+                source.source_incarnation.clone(),
+            )
         }
-        KvTransferCandidateSource::CacheOwner(owner) => candidates
-            .routing_snapshot
-            .as_ref()?
-            .router_hint_source(owner)?
-            .metadata
-            .source_control_endpoint
-            .as_str(),
     };
     if source_address.is_empty()
         || choice.prefix_blocks == 0
@@ -252,6 +262,7 @@ pub(crate) fn kv_copy_locations<'a, C: WorkerConfigLike>(
     }
     Some(KvCopyLocations {
         source_address: source_address.to_string(),
+        source_incarnation,
         chain: Cow::Borrowed(&candidates.block_hashes),
         local_prefix_blocks: copy.local_prefix_blocks,
         source_prefix_blocks: choice.prefix_blocks,
@@ -468,6 +479,7 @@ mod summary_tests {
         let other = WorkerWithDpRank::new(8, 0);
         let metadata = RouterHintSourceMetadata {
             source_control_endpoint: "tcp://owner:23280".to_string(),
+            source_incarnation: None,
             worker_type: "prefill".to_string(),
             topology_domains: HashMap::new(),
         };

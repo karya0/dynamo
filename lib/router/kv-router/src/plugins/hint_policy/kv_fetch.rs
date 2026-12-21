@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dynamo_kv_hints::KvSourceLocationsPayload;
+use dynamo_kv_indexer::KvTransferCandidateSource;
 use dynamo_scheduler::KvCopySource;
 
 use super::{
@@ -33,22 +34,28 @@ pub const KV_FETCH_ACTION_VERSION: &str = "1.0";
 
 /// The `kv.fetch@1.0` action that carries `payload`. The router numbers it when it composes the
 /// hint.
-fn fetch_action(payload: KvSourceLocationsPayload) -> KvHintAction {
+fn fetch_action(
+    payload: KvSourceLocationsPayload,
+    source_incarnation: Option<&str>,
+) -> KvHintAction {
     let KvSourceLocationsPayload {
         source_control_endpoint,
         block_hashes,
     } = payload;
-    KvHintAction::unnumbered(
-        KV_FETCH_ACTION_TYPE,
-        KV_FETCH_ACTION_VERSION,
-        BTreeMap::from([
-            (
-                "source_control_endpoint".to_string(),
-                serde_json::json!(source_control_endpoint),
-            ),
-            ("block_hashes".to_string(), serde_json::json!(block_hashes)),
-        ]),
-    )
+    let mut fields = BTreeMap::from([
+        (
+            "source_control_endpoint".to_string(),
+            serde_json::json!(source_control_endpoint),
+        ),
+        ("block_hashes".to_string(), serde_json::json!(block_hashes)),
+    ]);
+    if let Some(incarnation) = source_incarnation {
+        fields.insert(
+            "source_incarnation".to_string(),
+            serde_json::json!(incarnation),
+        );
+    }
+    KvHintAction::unnumbered(KV_FETCH_ACTION_TYPE, KV_FETCH_ACTION_VERSION, fields)
 }
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -105,12 +112,29 @@ fn kvcr_fetch(
     let locations = context
         .kv_copy_locations(copy)
         .ok_or_else(|| HintPolicyError::new("the copy source is no longer reachable"))?;
-    Ok(fetch_action(KvSourceLocationsPayload {
-        source_control_endpoint: locations.source_address().to_string(),
-        // kv.fetch@1.0 wants every hash from block 0 through the source's prefix; the target
-        // fetches what it lacks.
-        block_hashes: locations.chain()[..locations.source_prefix_blocks()].to_vec(),
-    }))
+    // kv.fetch@1.0 wants every hash from block 0 through the source's prefix; the target
+    // fetches what it lacks.
+    let block_hashes = &locations.chain()[..locations.source_prefix_blocks()];
+    if let Some(incarnation) = locations.source_incarnation()
+        && let KvTransferCandidateSource::CacheOwner(owner) = copy.source()
+    {
+        tracing::debug!(
+            request_id = context.request_id(),
+            source_control_endpoint = locations.source_address(),
+            source_incarnation = incarnation,
+            target_worker = copy.target().worker_id,
+            cache_owner_key = %format_args!("{:032x}", u128::from_be_bytes(owner.digest())),
+            block_hashes = %serde_json::json!(block_hashes),
+            "Guard cache owner selected for kv.fetch"
+        );
+    }
+    Ok(fetch_action(
+        KvSourceLocationsPayload {
+            source_control_endpoint: locations.source_address().to_string(),
+            block_hashes: block_hashes.to_vec(),
+        },
+        locations.source_incarnation(),
+    ))
 }
 
 /// Register `kv_fetch` on by default under the `kvcr` worker-selection policy, so a `kvcr` role
@@ -146,10 +170,13 @@ mod tests {
     /// The wire shape engines and KVCR read: field names and values are N-2 compatible.
     #[test]
     fn serializes_versioned_fetch_action() {
-        let mut action = fetch_action(KvSourceLocationsPayload {
-            source_control_endpoint: "tcp://127.0.0.1:23280".to_string(),
-            block_hashes: vec![ExternalSequenceBlockHash(11), ExternalSequenceBlockHash(22)],
-        });
+        let mut action = fetch_action(
+            KvSourceLocationsPayload {
+                source_control_endpoint: "tcp://127.0.0.1:23280".to_string(),
+                block_hashes: vec![ExternalSequenceBlockHash(11), ExternalSequenceBlockHash(22)],
+            },
+            None,
+        );
         action.action_id = "a1".to_string();
         let hint = KvHint::new("msg-123", vec![action]);
 

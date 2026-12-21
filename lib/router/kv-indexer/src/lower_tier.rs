@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 
 use dashmap::DashMap;
+use dynamo_kv_events::event::BlockIdMapping;
+use dynamo_router_protocol::identity::CacheOwnerId;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 #[cfg(feature = "bench")]
@@ -38,6 +40,7 @@ use crate::prelude::{
     ResidencyOwner, ResidencyOwnerKey, ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent,
     WorkerId, WorkerWithDpRank,
 };
+use crate::types::{CacheResidencyTask, ResolvedResidency};
 
 type WorkerSet = FxHashSet<WorkerWithDpRank>;
 type HintSourceSet = FxHashSet<ResidencyOwnerKey>;
@@ -887,6 +890,155 @@ impl LowerTierIndexer {
         }
     }
 
+    fn resolve_residency(
+        &self,
+        worker_blocks: &WorkerBlockIndex,
+        source: ResidencyOwner,
+        native_hashes: &[ExternalSequenceBlockHash],
+    ) -> Result<ResolvedResidency, KvRouterError> {
+        let source_blocks = worker_blocks
+            .get(&IndexedResidencyOwner::from_exact(source))
+            .filter(|state| state.owner == source)
+            .ok_or(KvRouterError::BlockNotFound)?;
+        let mappings = self.native_block_ids.lookup_native(source, native_hashes);
+        if mappings.len() != native_hashes.len() {
+            return Err(KvRouterError::BlockNotFound);
+        }
+        let mut by_parent = FxHashMap::default();
+        for mapping in &mappings {
+            let key = source_blocks
+                .blocks
+                .get(&mapping.routing)
+                .ok_or(KvRouterError::BlockNotFound)?;
+            if by_parent
+                .insert(key.parent(), (mapping.routing, key.local_hash))
+                .is_some()
+            {
+                return Err(KvRouterError::BlockNotFound);
+            }
+        }
+        let mut blocks = Vec::with_capacity(mappings.len());
+        let mut parent = None;
+        for _ in 0..mappings.len() {
+            let (block_hash, tokens_hash) = by_parent
+                .remove(&parent)
+                .ok_or(KvRouterError::BlockNotFound)?;
+            blocks.push(KvCacheStoredBlockData {
+                block_hash,
+                tokens_hash,
+                mm_extra_info: None,
+            });
+            parent = Some(block_hash);
+        }
+        Ok(ResolvedResidency {
+            store: KvCacheStoreData {
+                parent_hash: None,
+                start_position: Some(0),
+                blocks,
+            },
+            aliases: self
+                .native_block_ids
+                .has_routing_block_ids()
+                .then_some(mappings),
+        })
+    }
+
+    fn add_residency(
+        &self,
+        worker_blocks: &mut WorkerBlockIndex,
+        owner: CacheOwnerId,
+        prefix: ResolvedResidency,
+    ) -> Result<(), KvRouterError> {
+        let owner = ResidencyOwner::cache_owner(owner);
+        let ResolvedResidency { store, mut aliases } = prefix;
+        if let Some(aliases) = &aliases
+            && !self
+                .native_block_ids
+                .accepts_residency_aliases(owner, aliases)
+        {
+            return Err(KvRouterError::IndexerDroppedRequest);
+        }
+
+        let indexed_owner = IndexedResidencyOwner::from_exact(owner);
+        let existing = worker_blocks.get(&indexed_owner);
+        if let Some(existing) = existing {
+            match (
+                &mut aliases,
+                self.native_block_ids.has_source_aliases(owner),
+            ) {
+                (Some(aliases), false) => {
+                    // Other publishers can enable routing IDs after this owner
+                    // admitted native-only blocks. Preserve those as identity
+                    // mappings, and reject a conflicting reinterpretation.
+                    for alias in aliases.iter() {
+                        if alias.native != alias.routing
+                            && (existing.blocks.contains_key(&alias.native)
+                                || existing.blocks.contains_key(&alias.routing))
+                        {
+                            return Err(KvRouterError::IndexerDroppedRequest);
+                        }
+                    }
+                    aliases.extend(existing.blocks.keys().copied().map(|hash| BlockIdMapping {
+                        native: hash,
+                        routing: hash,
+                    }));
+                }
+                (None, true) => return Err(KvRouterError::IndexerDroppedRequest),
+                _ => {}
+            }
+        }
+        let added: Vec<_> = store
+            .blocks
+            .iter()
+            .map(|block| block.block_hash)
+            .filter(|hash| existing.is_none_or(|state| state.blocks.get(hash).is_none()))
+            .collect();
+        let expected = store.blocks.len();
+        let accepted = self
+            .store_blocks_impl(worker_blocks, owner, store)
+            .map_err(|_| KvRouterError::IndexerDroppedRequest)?;
+        if accepted != expected {
+            self.remove_blocks_impl(worker_blocks, owner, &added)
+                .map_err(|_| KvRouterError::IndexerDroppedRequest)?;
+            return Err(KvRouterError::IndexerDroppedRequest);
+        }
+        if let Some(aliases) = aliases {
+            self.native_block_ids.update_aliases(owner, &aliases, &[]);
+        }
+        Ok(())
+    }
+
+    fn remove_residency(
+        &self,
+        worker_blocks: &mut WorkerBlockIndex,
+        owner: CacheOwnerId,
+        native_hashes: Vec<ExternalSequenceBlockHash>,
+    ) -> Result<(), KvRouterError> {
+        let exact_owner = ResidencyOwner::cache_owner(owner);
+        let mut mappings = self
+            .native_block_ids
+            .lookup_native(exact_owner, &native_hashes);
+        mappings.retain(|mapping| {
+            self.native_block_ids
+                .accepts_residency_aliases(exact_owner, std::slice::from_ref(mapping))
+        });
+        let routing = mappings
+            .iter()
+            .map(|mapping| mapping.routing)
+            .collect::<Vec<_>>();
+        self.remove_blocks_impl(worker_blocks, exact_owner, &routing)
+            .map_err(|_| KvRouterError::IndexerDroppedRequest)?;
+        if self.native_block_ids.has_source_aliases(exact_owner) {
+            let removed = mappings
+                .iter()
+                .map(|mapping| mapping.native)
+                .collect::<Vec<_>>();
+            self.native_block_ids
+                .update_aliases(exact_owner, &[], &removed);
+        }
+        Ok(())
+    }
+
     fn apply_event(
         &self,
         worker_blocks: &mut WorkerBlockIndex,
@@ -927,9 +1079,9 @@ impl LowerTierIndexer {
             .residency_owner()
             .map_err(|_| KvCacheEventError::UnsupportedResidencyDomain)?;
         match event.event.data {
-            KvCacheEventData::Stored(store_data) => {
-                self.store_blocks_impl(worker_blocks, owner, store_data)
-            }
+            KvCacheEventData::Stored(store_data) => self
+                .store_blocks_impl(worker_blocks, owner, store_data)
+                .map(|_| ()),
             KvCacheEventData::Removed(remove_data) => {
                 self.remove_blocks_impl(worker_blocks, owner, &remove_data.block_hashes)
             }
@@ -942,7 +1094,7 @@ impl LowerTierIndexer {
         worker_blocks: &mut WorkerBlockIndex,
         owner: ResidencyOwner,
         store_data: KvCacheStoreData,
-    ) -> Result<(), KvCacheEventError> {
+    ) -> Result<usize, KvCacheEventError> {
         let mut parent_hash = store_data.parent_hash;
         let indexed_owner = IndexedResidencyOwner::from_exact(owner);
         let owner_state = worker_blocks.entry(indexed_owner).or_insert_with(|| {
@@ -960,6 +1112,7 @@ impl LowerTierIndexer {
         let owner_id = owner_state.id;
         let worker_map = &mut owner_state.blocks;
 
+        let mut accepted = 0;
         for block in store_data.blocks {
             let key = TransitionKey::new(parent_hash, block.tokens_hash);
 
@@ -994,9 +1147,10 @@ impl LowerTierIndexer {
 
             worker_map.insert(block.block_hash, key);
             parent_hash = Some(block.block_hash);
+            accepted += 1;
         }
         owner_state.publish_block_count();
-        Ok(())
+        Ok(accepted)
     }
 
     fn remove_blocks_impl(
@@ -1529,6 +1683,37 @@ impl SyncIndexer for LowerTierIndexer {
                 WorkerTask::ApproximateLru(task) => task.complete(Err(KvRouterError::Unsupported(
                     "approximate LRU is not supported for lower-tier indexers".to_string(),
                 ))),
+                WorkerTask::CacheResidency(task) => match *task {
+                    CacheResidencyTask::Resolve {
+                        source,
+                        native_hashes,
+                        reply,
+                    } => {
+                        let _ = reply.send(self.resolve_residency(
+                            &worker_blocks,
+                            source,
+                            &native_hashes,
+                        ));
+                    }
+                    CacheResidencyTask::Add {
+                        owner,
+                        prefix,
+                        reply,
+                    } => {
+                        let _ = reply.send(self.add_residency(&mut worker_blocks, owner, prefix));
+                    }
+                    CacheResidencyTask::Remove {
+                        owner,
+                        native_hashes,
+                        reply,
+                    } => {
+                        let _ = reply.send(self.remove_residency(
+                            &mut worker_blocks,
+                            owner,
+                            native_hashes,
+                        ));
+                    }
+                },
                 #[cfg(feature = "bench")]
                 WorkerTask::InstallObservation { writer, resp } => {
                     observation.install(writer, resp);
@@ -2502,6 +2687,7 @@ mod tests {
                 owner,
                 RouterHintSourceMetadata {
                     source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
+                    source_incarnation: None,
                     worker_type: "prefill".to_string(),
                     topology_domains: Default::default(),
                 },
@@ -2568,6 +2754,7 @@ mod tests {
             .unwrap();
         let metadata = RouterHintSourceMetadata {
             source_control_endpoint: "tcp://owner:23280".to_string(),
+            source_incarnation: None,
             worker_type: "prefill".to_string(),
             topology_domains: Default::default(),
         };
@@ -2623,6 +2810,7 @@ mod tests {
                 owner,
                 RouterHintSourceMetadata {
                     source_control_endpoint: "tcp://owner:23280".to_string(),
+                    source_incarnation: None,
                     worker_type: "prefill".to_string(),
                     topology_domains: Default::default(),
                 },
