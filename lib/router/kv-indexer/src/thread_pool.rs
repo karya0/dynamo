@@ -31,9 +31,7 @@ use super::{
 };
 use crate::prelude::*;
 use crate::pruning::{BlockEntry, PruneConfig, WorkerPruneManager};
-use crate::types::CacheResidencyTask;
 use dynamo_router_protocol::attempt::AttemptId;
-use dynamo_router_protocol::identity::CacheOwnerId;
 use dynamo_tokens::SequenceHash;
 #[cfg(feature = "bench")]
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -1149,67 +1147,6 @@ impl<T: SyncIndexer> ThreadPoolIndexer<T> {
     ) -> Result<(), KvRouterError> {
         self.record_routing_decision_hashes(worker, local_hashes, sequence_hashes)
             .await
-    }
-}
-
-impl ThreadPoolIndexer<crate::LowerTierIndexer> {
-    pub(crate) async fn add_cache_owner_residency(
-        &self,
-        source: ResidencyOwner,
-        owner: CacheOwnerId,
-        native_hashes: &[ExternalSequenceBlockHash],
-    ) -> Result<(), KvRouterError> {
-        let source_lane = match source {
-            ResidencyOwner::Worker(worker) => Self::get_or_assign_thread_idx(
-                &self.worker_assignments,
-                &self.worker_assignment_count,
-                worker,
-                self.num_workers,
-            ),
-            ResidencyOwner::CacheOwner(cache_owner) => self.cache_owner_thread_idx(cache_owner),
-        };
-        let prefix = self
-            .cache_residency_task(source_lane, |reply| CacheResidencyTask::Resolve {
-                source,
-                native_hashes: native_hashes.to_vec(),
-                reply,
-            })
-            .await?;
-        self.cache_residency_task(self.cache_owner_thread_idx(owner), |reply| {
-            CacheResidencyTask::Add {
-                owner,
-                prefix,
-                reply,
-            }
-        })
-        .await
-    }
-
-    pub(crate) async fn remove_cache_owner_residency(
-        &self,
-        owner: CacheOwnerId,
-        native_hashes: &[ExternalSequenceBlockHash],
-    ) -> Result<(), KvRouterError> {
-        self.cache_residency_task(self.cache_owner_thread_idx(owner), |reply| {
-            CacheResidencyTask::Remove {
-                owner,
-                native_hashes: native_hashes.to_vec(),
-                reply,
-            }
-        })
-        .await
-    }
-
-    async fn cache_residency_task<T>(
-        &self,
-        lane: usize,
-        task: impl FnOnce(oneshot::Sender<Result<T, KvRouterError>>) -> CacheResidencyTask,
-    ) -> Result<T, KvRouterError> {
-        let (reply, receiver) = oneshot::channel();
-        self.worker_event_channels[lane]
-            .send(WorkerTask::CacheResidency(Box::new(task(reply))))
-            .map_err(|_| KvRouterError::IndexerOffline)?;
-        await_lane_reply(receiver, &self.thread_exited[lane]).await?
     }
 }
 

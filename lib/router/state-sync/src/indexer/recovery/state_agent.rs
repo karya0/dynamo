@@ -42,7 +42,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::membership::kv_state_agent::{
     KV_STATE_ATTACHMENT_TOPIC_V2, KV_STATE_EVENT_TOPIC_V2, KV_STATE_SOURCE_TOPIC_V2,
-    KvStateAttachmentAdvertisement, KvStateSourceAdvertisement, attachment_record_id,
+    KvStateAttachmentAdvertisement, KvStateIngressProtocol, KvStateSourceAdvertisement,
+    attachment_record_id,
 };
 use crate::{
     direct_zmq_fan_in::{
@@ -64,9 +65,6 @@ const RECONCILE_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// Concurrent status handshakes per router; snapshots share the recovery lane's
 /// separate budget.
 const STATUS_CONCURRENCY_LIMIT: usize = 64;
-
-pub(super) mod guard_residency;
-use guard_residency::{GuardResidencies, GuardResidencyCommand, GuardResidencyIngress};
 
 #[derive(Clone)]
 struct OwnerRuntime {
@@ -96,13 +94,12 @@ struct OwnerIngest {
     attachment_generation: Option<u64>,
     last_worker: Option<WorkerWithDpRank>,
     recovery_required: bool,
+    strict_cursor: bool,
     /// Present while recovery is in flight: live events are buffered, then
     /// replayed after the recovered cursor.
     tail: Option<OwnerRecoveryTail>,
     /// Unbound from its owner; late batches are dropped.
     retired: bool,
-    /// A detached owner with advisory inventory supplied through the snapshot ingress.
-    guard_snapshot: bool,
 }
 
 type SharedIngest = Arc<Mutex<OwnerIngest>>;
@@ -149,13 +146,6 @@ impl LiveIngest {
             return;
         }
         if ingest.recovery_required {
-            return;
-        }
-        if ingest.guard_snapshot && !events.is_empty() {
-            // A source cannot supply both independent snapshots and V2 KV
-            // events for one owner. Reconciliation withdraws the overlay.
-            ingest.recovery_required = true;
-            let _ = self.withdrawn.send((ingest.owner, publisher_id));
             return;
         }
         apply_events_for_owner(&self.indexer, events, &mut ingest).await;
@@ -574,9 +564,14 @@ enum OwnerRecoveryResult {
 
 /// Router-owned state-agent work plus the filtered legacy source view.
 pub(crate) struct KvStateRouterHandle {
-    pub(super) legacy_membership: KvSourceMembershipWatch,
-    pub(super) completion: oneshot::Receiver<()>,
-    pub(super) guard_ingress: GuardResidencyIngress,
+    pub(crate) legacy_membership: KvSourceMembershipWatch,
+    completion: oneshot::Receiver<()>,
+}
+
+impl KvStateRouterHandle {
+    pub(crate) fn into_parts(self) -> (KvSourceMembershipWatch, oneshot::Receiver<()>) {
+        (self.legacy_membership, self.completion)
+    }
 }
 
 pub(crate) async fn start_state_agent_router(
@@ -614,7 +609,6 @@ pub(crate) async fn start_state_agent_router(
     let (completion_tx, completion_rx) = oneshot::channel();
     let fence = SharedFence::default();
     let (fenced_tx, fenced_rx) = mpsc::unbounded_channel();
-    let (guard_ingress, guard_rx) = GuardResidencyIngress::channel(endpoint.clone());
     start_observation_fence(
         component.clone(),
         indexer.clone(),
@@ -637,7 +631,6 @@ pub(crate) async fn start_state_agent_router(
             recognized_tx,
             fence,
             fenced_rx,
-            guard_rx,
             cancellation_token,
         )
         .await;
@@ -646,7 +639,6 @@ pub(crate) async fn start_state_agent_router(
     Ok(KvStateRouterHandle {
         legacy_membership,
         completion: completion_rx,
-        guard_ingress,
     })
 }
 
@@ -782,7 +774,6 @@ async fn run_state_agent_router(
     recognized_tx: watch::Sender<HashSet<WorkerWithDpRank>>,
     fence: SharedFence,
     mut fenced_rx: mpsc::UnboundedReceiver<Affected>,
-    mut guard_rx: mpsc::Receiver<GuardResidencyCommand>,
     cancel: CancellationToken,
 ) {
     let mut attachment_stream: Option<DiscoveryStream> = None;
@@ -806,7 +797,6 @@ async fn run_state_agent_router(
     let mut next_recovery_schedule = 0u64;
     let mut retries = RecoveryRetries::default();
     let mut dirty = DirtyOwners::default();
-    let mut guards = GuardResidencies::default();
 
     loop {
         enum Input {
@@ -816,8 +806,6 @@ async fn run_state_agent_router(
             Fenced(Affected),
             Withdrawn((CacheOwnerId, u64)),
             Recovery(Option<Box<OwnerRecoveryResult>>),
-            GuardSnapshot(GuardResidencyCommand),
-            GuardExpiry,
             Retry,
             /// An input V2 routing depends on ended; it stays withdrawn.
             Ended(&'static str),
@@ -847,8 +835,6 @@ async fn run_state_agent_router(
                 }
             } => Input::Ended("V2 KV state event ingest ended"),
             result = recovery_rx.recv() => Input::Recovery(result.map(Box::new)),
-            _ = wait_for_retry_deadline(guards.next_expiry()) => Input::GuardExpiry,
-            Some(request) = guard_rx.recv() => Input::GuardSnapshot(request),
             _ = wait_for_retry_deadline(retries.next_deadline()) => Input::Retry,
         };
         match input {
@@ -950,6 +936,9 @@ async fn run_state_agent_router(
                 {
                     Some(state) => {
                         (retry_fence.activation_expected && !state.ready)
+                            || (retry_fence.source.ingress_protocol
+                                == KvStateIngressProtocol::StandaloneResidencyV1
+                                && !state.hint_ready)
                             || match &state.ingest {
                                 Some(ingest) => ingest.lock().await.recovery_required,
                                 None => true,
@@ -962,26 +951,6 @@ async fn run_state_agent_router(
                 }
             }
             Input::Recovery(None) => break,
-            Input::GuardSnapshot(command) => {
-                guards
-                    .apply(command, &indexer, &runtime, &fence, &live_ingest.withdrawn)
-                    .await
-            }
-            Input::GuardExpiry => {
-                for owner in guards.expired_owners() {
-                    if let Err(error) = guards
-                        .withdraw(owner, &indexer, runtime.get(&owner), Some(&fence))
-                        .await
-                    {
-                        tracing::warn!(%owner, %error, "Failed to expire Guard inventory");
-                        fence
-                            .lock()
-                            .await
-                            .invalidate(&indexer, &Affected::Owners(HashSet::from([owner])));
-                        dirty.mark(owner);
-                    }
-                }
-            }
             Input::Retry => {
                 let (all, due) = retries.take_due();
                 dirty.all |= all;
@@ -1077,24 +1046,7 @@ async fn run_state_agent_router(
         let Some(transport) = transport.as_ref() else {
             continue;
         };
-        let mut owners = HashSet::new();
-        let mut retry_guard_clear = false;
-        for owner in dirty.take(&runtime, &sources, &attachments) {
-            if let Err(error) = guards
-                .withdraw(owner, &indexer, runtime.get(&owner), None)
-                .await
-            {
-                tracing::warn!(%owner, %error, "Failed to withdraw Guard inventory before recovery");
-                fence
-                    .lock()
-                    .await
-                    .invalidate(&indexer, &Affected::Owners(HashSet::from([owner])));
-                retries.all.schedule();
-                retry_guard_clear = true;
-            } else {
-                owners.insert(owner);
-            }
-        }
+        let owners = dirty.take(&runtime, &sources, &attachments);
         let membership_snapshot = membership.borrow().clone();
         let Some(schedule_generation) = next_recovery_schedule.checked_add(1) else {
             tracing::error!("KV state recovery schedule generation exhausted");
@@ -1126,7 +1078,7 @@ async fn run_state_agent_router(
         {
             tracing::warn!(%error, %endpoint, "KV state-source reconciliation failed closed");
             retries.all.schedule();
-        } else if !retry_guard_clear {
+        } else {
             retries.all = RetryTimer::default();
         }
     }
@@ -1764,13 +1716,14 @@ async fn schedule_state_sources(
                     attachment_generation: expected_generation,
                     last_worker: recognized_worker,
                     recovery_required: attachment_changed,
+                    strict_cursor: source.ingress_protocol
+                        == KvStateIngressProtocol::StandaloneResidencyV1,
                     tail: Some(OwnerRecoveryTail {
                         attachment_generation: expected_generation,
                         schedule_generation,
                         rank: RankState::default(),
                     }),
                     retired: false,
-                    guard_snapshot: false,
                 }));
                 bindings.insert(source.publisher_id, ingest.clone());
                 (ingest, 0, attachment_changed)
@@ -2041,7 +1994,9 @@ async fn finish_owner_recovery(
                     }
                 };
                 if plan.recovery_required
-                    && plan.previous_publisher_id != Some(plan.source.publisher_id)
+                    && (plan.previous_publisher_id != Some(plan.source.publisher_id)
+                        || plan.source.ingress_protocol
+                            == KvStateIngressProtocol::StandaloneResidencyV1)
                 {
                     clear_cache_owner(indexer, plan.owner, 0).await?;
                 }
@@ -2368,6 +2323,16 @@ async fn apply_events_for_owner(
         if let Some(expected) = state.recovered_cursor.checked_add(1)
             && event_id > expected
         {
+            if state.strict_cursor {
+                tracing::warn!(
+                    publisher_id,
+                    expected,
+                    event_id,
+                    "Guard event gap; recovering before hints resume"
+                );
+                state.recovery_required = true;
+                break;
+            }
             tracing::warn!(
                 publisher_id,
                 expected,
@@ -2405,7 +2370,7 @@ async fn apply_events_for_owner(
         let is_clear = matches!(event.event.data, KvCacheEventData::Cleared);
         if let Err(error) = indexer.try_apply_event(event).await {
             tracing::warn!(publisher_id, event_id, %error, "Failed to apply advisory KV state event");
-            if is_clear {
+            if is_clear || state.strict_cursor {
                 state.recovery_required = true;
                 break;
             }
@@ -2595,81 +2560,10 @@ mod tests {
             attachment_generation,
             last_worker,
             recovery_required: false,
+            strict_cursor: false,
             tail: None,
             retired: false,
-            guard_snapshot: false,
         }))
-    }
-
-    async fn assert_guard_cut_expiry(during_admission: bool, expected_error: &str) {
-        let guard = owner(4);
-        let source = owner(5);
-        let (_, indexer) = test_indexer();
-        let ingest = bound_ingest(guard, 41, None, None);
-        let source_ingest = bound_ingest(source, 51, None, None);
-        let binding = |publisher_id, ingest| OwnerRuntime {
-            publisher_id: Some(publisher_id),
-            ingest: Some(ingest),
-            attachment_generation: None,
-            last_worker: None,
-            ready: false,
-            attached_worker: None,
-            router_hint_source: None,
-            hint_ready: true,
-            revision: OwnerRevision::default(),
-        };
-        let runtime = HashMap::from([
-            (guard, binding(41, ingest.clone())),
-            (source, binding(51, source_ingest.clone())),
-        ]);
-        let fence = Arc::new(Mutex::new(ProjectionFence::default()));
-        let (withdrawn, _) = mpsc::unbounded_channel();
-        let (ingress, mut commands) =
-            GuardResidencyIngress::channel(EndpointId::from("test/worker/generate"));
-        let mut guards = GuardResidencies::default();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let reply = tokio::spawn(async move {
-            ingress
-                .submit(
-                    guard,
-                    41,
-                    guard_residency::GuardResidencySnapshot {
-                        guard_incarnation: "41".into(),
-                        sequence: 1,
-                        sources: vec![guard_residency::GuardResidencyPrefix {
-                            source_id: source.to_string(),
-                            source_incarnation: "51".into(),
-                            hashes: vec![ExternalSequenceBlockHash(7)],
-                        }],
-                    },
-                    Some(deadline),
-                )
-                .await
-        });
-        let command = commands.recv().await.unwrap();
-        {
-            let source_lock = source_ingest.lock().await;
-            let mut apply =
-                std::pin::pin!(guards.apply(command, &indexer, &runtime, &fence, &withdrawn));
-            if during_admission {
-                // Hold the source ingest guard after admission has started.
-                assert!(futures::poll!(apply.as_mut()).is_pending());
-            }
-            tokio::time::advance(Duration::from_secs(2)).await;
-            drop(source_lock);
-            apply.await;
-        }
-
-        let error = reply.await.unwrap().unwrap_err();
-        assert_eq!(error.to_string(), expected_error);
-        assert!(guards.next_expiry().is_none());
-        assert_eq!(ingest.lock().await.guard_snapshot, during_admission);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn guard_cut_expired_while_queued_or_applying_is_rejected() {
-        assert_guard_cut_expiry(false, "Guard snapshot expired before admission").await;
-        assert_guard_cut_expiry(true, "Guard snapshot expired during admission").await;
     }
 
     fn live_ingest(
@@ -3490,5 +3384,32 @@ mod tests {
         let state = ingest.lock().await;
         assert!(state.recovery_required);
         assert_eq!(state.recovered_cursor, 0);
+    }
+
+    #[tokio::test]
+    async fn detached_guard_withdraws_on_a_live_cursor_gap() {
+        let owner = owner(4);
+        let ingest = bound_ingest(owner, 41, None, None);
+        ingest.lock().await.strict_cursor = true;
+        let (live, mut withdrawn) = live_ingest(Indexer::None, &[&ingest]);
+        let remove = |id| {
+            RouterEvent::with_cache_owner(
+                0,
+                KvCacheEvent {
+                    event_id: id,
+                    data: KvCacheEventData::Removed(KvCacheRemoveData {
+                        block_hashes: vec![],
+                    }),
+                    dp_rank: 0,
+                },
+                StorageTier::HostPinned,
+                owner,
+            )
+        };
+        live.apply(41, vec![remove(1), remove(3)]).await;
+        assert_eq!(withdrawn.try_recv().unwrap(), (owner, 41));
+        let state = ingest.lock().await;
+        assert!(state.recovery_required);
+        assert_eq!(state.recovered_cursor, 1);
     }
 }

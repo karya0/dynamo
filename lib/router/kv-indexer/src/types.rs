@@ -9,7 +9,6 @@ use tokio::sync::oneshot;
 
 use crate::kv_hints::KvTransferCandidates;
 use crate::prelude::*;
-use dynamo_router_protocol::identity::CacheOwnerId;
 use dynamo_tokens::SequenceHash;
 use rustc_hash::FxHashMap;
 
@@ -289,7 +288,6 @@ pub enum WorkerTask {
         resp: oneshot::Sender<bool>,
     },
     ApproximateLru(super::ApproximateLruTask),
-    CacheResidency(Box<CacheResidencyTask>),
     #[cfg(feature = "bench")]
     InstallObservation {
         writer: EventCompletionWriter,
@@ -334,31 +332,6 @@ pub enum WorkerTask {
     /// Keep live per-rank block counts in these counters from now on.
     TrackResidentBlocks(crate::ResidentBlockCountsHandle),
     Terminate,
-}
-
-/// A root-aligned prefix resolved on its source lane.
-pub struct ResolvedResidency {
-    pub(crate) store: KvCacheStoreData,
-    pub(crate) aliases: Option<Vec<dynamo_kv_events::event::BlockIdMapping>>,
-}
-
-/// In-process mutations and reads of the host-tier residency index.
-pub enum CacheResidencyTask {
-    Resolve {
-        source: ResidencyOwner,
-        native_hashes: Vec<ExternalSequenceBlockHash>,
-        reply: oneshot::Sender<Result<ResolvedResidency, KvRouterError>>,
-    },
-    Add {
-        owner: CacheOwnerId,
-        prefix: ResolvedResidency,
-        reply: oneshot::Sender<Result<(), KvRouterError>>,
-    },
-    Remove {
-        owner: CacheOwnerId,
-        native_hashes: Vec<ExternalSequenceBlockHash>,
-        reply: oneshot::Sender<Result<(), KvRouterError>>,
-    },
 }
 
 /// A request to process a routing decision.

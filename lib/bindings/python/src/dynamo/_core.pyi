@@ -3042,6 +3042,10 @@ class KvStateAgentHost:
     ) -> None:
         ...
 
+    @staticmethod
+    async def run_guard(endpoint: Endpoint, config_json: str) -> None:
+        ...
+
     async def start(self) -> None:
         ...
 

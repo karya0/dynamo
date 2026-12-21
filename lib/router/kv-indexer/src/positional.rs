@@ -283,7 +283,6 @@ impl SyncIndexer for PositionalIndexer {
                 } => {
                     self.remove_worker_dp_rank_impl(&mut worker_blocks, worker_id, dp_rank);
                 }
-                WorkerTask::CacheResidency(_) => {}
                 WorkerTask::DumpEvents(sender) => {
                     let events = self.dump_events(&worker_blocks);
                     if let Err(e) = sender.send(Ok(events)) {

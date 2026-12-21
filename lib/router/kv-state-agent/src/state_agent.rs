@@ -408,10 +408,9 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             self.publish_status();
             return Err(error).context("failed to admit standalone cache owner event locally");
         }
-        let removes_blocks = matches!(event.event.data, KvCacheEventData::Removed(_));
         let result = self.publisher.publish_events(&[event]).await;
-        if removes_blocks && result.is_err() {
-            // Discovery withdrawal invalidates routers that missed the eviction.
+        if result.is_err() {
+            // A failed publication makes the live cursor and recovered view disagree.
             self.cache_owner_domain_failed = true;
             self.publish_status();
         } else {
@@ -1402,8 +1401,8 @@ impl StandaloneCacheOwner {
 
     /// Admit one normalized stored or removed event to local recovery and publish it.
     ///
-    /// The source assigns the event ID and retains locally admitted events
-    /// after publication failure. Local admission failure retires the source.
+    /// The source assigns the event ID. Admission and publication failures
+    /// retire the source and withdraw its discovery record.
     /// Cancellation after enqueue leaves the event committed to the queue.
     pub async fn publish(&self, mut event: RouterEvent) -> Result<()> {
         if event.state_source != Some(self.0.identity.cache_owner_id)

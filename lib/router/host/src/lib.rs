@@ -39,7 +39,7 @@ use dynamo_kv_router::plugins::worker_selection::{
     WorkerInfo, WorkerInputs, WorkerSelectionPolicyContext, WorkerSelectionPolicyFactory,
 };
 use dynamo_kv_router::tracking_hash::tracking_hash_context;
-use dynamo_router_protocol::identity::{CacheOwnerId, DEFAULT_ROUTING_GROUP, RoutingPartitionRef};
+use dynamo_router_protocol::identity::{DEFAULT_ROUTING_GROUP, RoutingPartitionRef};
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_runtime::{
     CancellationToken,
@@ -64,7 +64,6 @@ pub use dynamo_scheduler::host::OverlapScoresResponse;
 
 pub(crate) mod embedded;
 pub mod encoder_router;
-mod guard_residency;
 pub mod lora_demand;
 #[cfg(test)]
 mod lora_demand_tests;
@@ -1160,15 +1159,6 @@ impl KvRouter {
         // release bookings.
         replica_ingress.start().await?;
         tracing::info!("KV Routing initialized");
-        guard_residency::start_if_configured(
-            &endpoint,
-            model_name.as_deref(),
-            worker_type,
-            block_size,
-            runtime_ingress.as_ref(),
-            cancellation_token.child_token(),
-        )
-        .await?;
         let cancellation_token = cancellation_guard.disarm();
         Ok(Self {
             admission_policy,
@@ -1285,21 +1275,6 @@ impl KvRouter {
 
     pub fn indexer(&self) -> &Indexer {
         &self.indexer
-    }
-
-    /// Applies a trusted standalone Guard inventory cut outside the request path.
-    pub async fn apply_guard_residency_snapshot(
-        &self,
-        owner: CacheOwnerId,
-        publisher: u64,
-        snapshot: indexer::GuardResidencySnapshot,
-    ) -> Result<()> {
-        self.ingress
-            .as_ref()
-            .and_then(|runtime| runtime.guard_residency_ingress())
-            .ok_or_else(|| anyhow::anyhow!("Guard snapshots require local V2 KV event ingress"))?
-            .submit(owner, publisher, snapshot, None)
-            .await
     }
 
     pub fn kv_router_config(&self) -> &KvRouterConfig {

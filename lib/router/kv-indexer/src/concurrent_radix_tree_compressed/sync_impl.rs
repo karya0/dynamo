@@ -169,7 +169,6 @@ impl SyncIndexer for ConcurrentRadixTreeCompressed {
                         tracker.remove(|worker| worker == rank);
                     }
                 }
-                WorkerTask::CacheResidency(_) => {}
                 WorkerTask::DumpEvents(_sender) => {
                     let _ = _sender.send(Ok(Vec::new()));
                 }

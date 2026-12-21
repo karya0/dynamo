@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import signal
+from pathlib import Path
 from typing import Any
 
 import uvloop
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Dynamo KV state-agent host")
+    parser.add_argument("--guard-copy-config", type=Path)
     parser.add_argument("--max-slots", type=int, default=8)
     parser.add_argument(
         "--slots-per-socket",
@@ -62,6 +64,19 @@ async def worker(runtime: DistributedRuntime) -> None:
         raise ValueError("--slots-per-socket must be greater than zero")
 
     namespace = os.environ.get("DYN_NAMESPACE", "dynamo")
+    if args.guard_copy_config is not None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, runtime.shutdown)
+        try:
+            await KvStateAgentHost.run_guard(
+                runtime.endpoint(f"{namespace}.kv_state_agent.guard"),
+                args.guard_copy_config.read_text(),
+            )
+        finally:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                loop.remove_signal_handler(sig)
+        return
     host = KvStateAgentHost(
         runtime.endpoint(f"{namespace}.kv_state_agent.control"),
         args.max_slots,

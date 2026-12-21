@@ -5,7 +5,7 @@ use std::{collections::HashMap, io::Write, time::Duration};
 
 use anyhow::{Context, Result};
 use dynamo_kv_events::{
-    event::RouterEvent,
+    event::{BlockIdMappingUpdate, KvCacheEvent, KvCacheEventData, KvCacheRemoveData, RouterEvent},
     residency::StorageTier,
     zmq_wire::{RawKvEvent, ZmqEventNormalizer},
 };
@@ -33,20 +33,22 @@ use dynamo_runtime::{
     DistributedRuntime, Runtime, component::Endpoint, distributed::DistributedConfig,
     traits::DistributedRuntimeProvider,
 };
-use dynamo_state_sync::{
-    indexer::{GuardResidencyPrefix, GuardResidencySnapshot},
-    membership::{KvSourceMembershipCoordinator, kv_state_agent::RouterHintAdvertisement},
+use dynamo_state_sync::membership::{
+    KvSourceMembershipCoordinator, kv_state_agent::RouterHintAdvertisement,
 };
 use tokio::sync::watch;
 
-const BLOCK_SIZE: u32 = 2;
+const BLOCK_SIZE: u32 = 64;
 const WORKER_ID: u64 = 7;
 const GUARD_INCARNATION: &str = "guard-test-incarnation";
 const GUARD_A: &str = "tcp://guard-a:9000";
-const RESTARTED_A: &str = "tcp://guard-a-restarted:9000";
 const PREFILL_OWNER: &str = "tcp://prefill-owner:9000";
-const PROMPT_A: [u32; 5] = [11, 12, 13, 14, 15];
-const SOURCE_NATIVE_HASHES: [u64; 2] = [1001, 1002];
+const SOURCE_NATIVE_HASHES: [u64; 4] = [
+    8498126366148878364,
+    320462051779686362,
+    6673584948444819451,
+    10944118617442981928,
+];
 
 fn owner_id(slot: u8) -> CacheOwnerId {
     CacheOwnerId::new(
@@ -67,6 +69,7 @@ async fn start_owner(
     cache_owner_id: CacheOwnerId,
     control: &str,
     worker_type: WorkerType,
+    incarnation: Option<&str>,
 ) -> Result<StandaloneCacheOwner> {
     StandaloneCacheOwner::start(
         serving
@@ -81,8 +84,7 @@ async fn start_owner(
             router_hint_source: RouterHintAdvertisement::new(
                 Some(RouterHintSourceMetadata {
                     source_control_endpoint: control.to_owned(),
-                    source_incarnation: (worker_type == WorkerType::Aggregated)
-                        .then(|| GUARD_INCARNATION.into()),
+                    source_incarnation: incarnation.map(str::to_owned),
                     worker_type: worker_type.to_string(),
                     topology_domains: HashMap::new(),
                 }),
@@ -94,7 +96,12 @@ async fn start_owner(
     .await
 }
 
-async fn wait_for_fetch(router: &KvRouter, prompt: &[u32], expected: &[u64]) -> Result<()> {
+async fn wait_for_fetch(
+    router: &KvRouter,
+    prompt: &[u32],
+    expected: &[u64],
+    incarnation: &str,
+) -> Result<()> {
     let mut last = String::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         for attempt in 0u64.. {
@@ -144,8 +151,9 @@ async fn wait_for_fetch(router: &KvRouter, prompt: &[u32], expected: &[u64]) -> 
                                 .map(|hash| hash.0)
                                 .eq(expected.iter().copied())
                         {
-                            assert_eq!(action.payload["source_incarnation"], GUARD_INCARNATION);
-                            return Ok(());
+                            if action.payload["source_incarnation"] == incarnation {
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -228,52 +236,141 @@ async fn start_router(endpoint: &Endpoint) -> Result<RouterFixture> {
 async fn standalone_guard_recovers_and_hints_only_its_current_inventory() -> Result<()> {
     let drt = DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
         .await?;
-    verify_guard_snapshots(&drt).await
+    let namespace = drt.namespace("guard-events")?;
+    let endpoint = namespace.component("worker")?.endpoint("generate");
+    let guard_id = owner_id(4);
+    let source_id = owner_id(5);
+    let prompt: Vec<u32> = (1000..1257).collect();
+    let guard = start_owner(
+        &endpoint,
+        "guard",
+        guard_id,
+        GUARD_A,
+        WorkerType::Aggregated,
+        Some(GUARD_INCARNATION),
+    )
+    .await?;
+    let original_publisher = guard.status().identity.publisher_id;
+    let source = start_owner(
+        &endpoint,
+        "source",
+        source_id,
+        PREFILL_OWNER,
+        WorkerType::Prefill,
+        None,
+    )
+    .await?;
+    let fixture = start_router(&endpoint).await?;
+    for event in normalized_source_events(source_id, &prompt)? {
+        source.publish(event).await?;
+    }
+    wait_for_source(&fixture.router, source_id, true).await?;
+    wait_for_fetch(&fixture.router, &prompt, &[], GUARD_INCARNATION).await?;
+    let wrong_owner = normalized_source_events(source_id, &prompt)?.remove(0);
+    assert!(guard.publish(wrong_owner).await.is_err());
+    let guard_stores = normalized_source_events(guard_id, &prompt)?;
+    for event in guard_stores.iter().cloned() {
+        guard.publish(event).await?;
+    }
+    wait_for_fetch(
+        &fixture.router,
+        &prompt,
+        &SOURCE_NATIVE_HASHES,
+        GUARD_INCARNATION,
+    )
+    .await?;
+
+    source.shutdown().await?;
+    wait_for_source(&fixture.router, source_id, false).await?;
+    let recovered = start_router(&endpoint).await?;
+    wait_for_fetch(
+        &recovered.router,
+        &prompt,
+        &SOURCE_NATIVE_HASHES,
+        GUARD_INCARNATION,
+    )
+    .await?;
+
+    let alias = guard_stores[1]
+        .block_id_mapping
+        .as_ref()
+        .context("expected native IDs")?
+        .stored[0];
+    let mut removed = RouterEvent::with_cache_owner(
+        0,
+        KvCacheEvent {
+            event_id: 0,
+            dp_rank: 0,
+            data: KvCacheEventData::Removed(KvCacheRemoveData {
+                block_hashes: vec![alias.routing],
+            }),
+        },
+        StorageTier::HostPinned,
+        guard_id,
+    );
+    removed.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
+        stored: Vec::new(),
+        removed: vec![ExternalSequenceBlockHash(SOURCE_NATIVE_HASHES[1])],
+    }));
+    guard.publish(removed).await?;
+    wait_for_fetch(
+        &recovered.router,
+        &prompt,
+        &SOURCE_NATIVE_HASHES[..1],
+        GUARD_INCARNATION,
+    )
+    .await?;
+    guard.shutdown().await?;
+    wait_for_fetch(&recovered.router, &prompt, &[], GUARD_INCARNATION).await?;
+
+    let restarted_incarnation = "restarted-guard";
+    let restarted = start_owner(
+        &endpoint,
+        "restarted",
+        guard_id,
+        GUARD_A,
+        WorkerType::Aggregated,
+        Some(restarted_incarnation),
+    )
+    .await?;
+    assert_ne!(restarted.status().identity.publisher_id, original_publisher);
+    for event in guard_stores {
+        restarted.publish(event).await?;
+    }
+    wait_for_fetch(
+        &recovered.router,
+        &prompt,
+        &SOURCE_NATIVE_HASHES,
+        restarted_incarnation,
+    )
+    .await?;
+    restarted.shutdown().await?;
+    Ok(())
 }
 
-fn normalized_source_event(id: CacheOwnerId) -> Result<RouterEvent> {
+/// Reconstruct the fields used by the normalizer from the four r24 Store rows.
+fn normalized_source_events(id: CacheOwnerId, prompt: &[u32]) -> Result<Vec<RouterEvent>> {
     let mut normalizer = ZmqEventNormalizer::new(BLOCK_SIZE);
     normalizer.translate_native_block_ids();
-    let raw: RawKvEvent = serde_json::from_value(serde_json::json!({
-        "type": "BlockStored",
-        "block_hashes": SOURCE_NATIVE_HASHES,
-        "parent_block_hash": null,
-        "token_ids": &PROMPT_A[..4],
-        "block_size": BLOCK_SIZE,
-        "medium": "CPU_PINNED",
-    }))?;
     let worker = WorkerWithDpRank::new(WORKER_ID, 0);
-    let event = normalizer
-        .normalize(raw, 0, worker)
-        .context("normalizer dropped source prefix")?
-        .into_router_event()
-        .context("expected worker ownership")?;
-    let mut owned = RouterEvent::with_cache_owner(0, event.event, StorageTier::HostPinned, id);
-    owned.block_id_mapping = event.block_id_mapping;
-    Ok(owned)
-}
-
-async fn apply_when_ready(
-    router: &KvRouter,
-    owner: CacheOwnerId,
-    publisher: u64,
-    cut: impl Fn() -> GuardResidencySnapshot,
-) -> Result<()> {
-    let mut last = None;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match router
-                .apply_guard_residency_snapshot(owner, publisher, cut())
-                .await
-            {
-                Ok(()) => return,
-                Err(error) => last = Some(error),
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .with_context(|| format!("Guard was never ready for its receipt: {last:?}"))
+    let mut events = Vec::new();
+    for (index, hash) in SOURCE_NATIVE_HASHES.into_iter().enumerate() {
+        let start = index * BLOCK_SIZE as usize;
+        let raw: RawKvEvent = serde_json::from_value(serde_json::json!({
+            "type": "BlockStored", "block_hashes": [hash],
+            "parent_block_hash": index.checked_sub(1).map(|parent| SOURCE_NATIVE_HASHES[parent]),
+            "token_ids": &prompt[start..start + BLOCK_SIZE as usize],
+            "block_size": BLOCK_SIZE, "medium": "CPU", "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention", "ownership": "kvcr",
+        }))?;
+        let event = normalizer
+            .normalize(raw, index as u64, worker)
+            .context("normalizer dropped r24 row")?;
+        let mut owned = RouterEvent::with_cache_owner(0, event.event, StorageTier::HostPinned, id);
+        owned.block_id_mapping = event.block_id_mapping;
+        events.push(owned);
+    }
+    Ok(events)
 }
 
 async fn wait_for_source(router: &KvRouter, source: CacheOwnerId, present: bool) -> Result<()> {
@@ -293,139 +390,4 @@ async fn wait_for_source(router: &KvRouter, source: CacheOwnerId, present: bool)
     })
     .await
     .with_context(|| format!("source owner presence never reached {present}"))?
-}
-
-async fn verify_guard_snapshots(drt: &DistributedRuntime) -> Result<()> {
-    let namespace = drt.namespace("guard-snapshots")?;
-    let endpoint = namespace.component("worker")?.endpoint("generate");
-    let guard_id = owner_id(4);
-    let source_id = owner_id(5);
-    let guard = start_owner(
-        &endpoint,
-        "guard",
-        guard_id,
-        GUARD_A,
-        WorkerType::Aggregated,
-    )
-    .await?;
-    // Keep the source eligible for prefix resolution but ineligible to serve
-    // the aggregated request's fetch hint, so the decision proves Guard use.
-    let source = start_owner(
-        &endpoint,
-        "source",
-        source_id,
-        PREFILL_OWNER,
-        WorkerType::Prefill,
-    )
-    .await?;
-    let publisher = guard.status().identity.publisher_id;
-    let source_publisher = source.status().identity.publisher_id;
-    let cut = |sequence, blocks| GuardResidencySnapshot {
-        guard_incarnation: GUARD_INCARNATION.to_string(),
-        sequence,
-        sources: vec![GuardResidencyPrefix {
-            source_id: source_id.to_string(),
-            source_incarnation: source_publisher.to_string(),
-            hashes: SOURCE_NATIVE_HASHES[..blocks]
-                .iter()
-                .copied()
-                .map(ExternalSequenceBlockHash)
-                .collect(),
-        }],
-    };
-    let fixture = start_router(&endpoint).await?;
-    let router = &fixture.router;
-    let apply = |sequence, blocks| {
-        router.apply_guard_residency_snapshot(guard_id, publisher, cut(sequence, blocks))
-    };
-    let full = &SOURCE_NATIVE_HASHES;
-    let root = &SOURCE_NATIVE_HASHES[..1];
-
-    // The receipt can arrive before source metadata. The same sequence cannot
-    // retry the unresolved addition once the source has recovered.
-    apply_when_ready(router, guard_id, publisher, || cut(1, 2)).await?;
-    wait_for_fetch(router, &PROMPT_A, &[]).await?;
-    assert!(source.status().attachment.is_none());
-    assert!(
-        source
-            .publish(normalized_source_event(guard_id)?)
-            .await
-            .is_err()
-    );
-    source.publish(normalized_source_event(source_id)?).await?;
-    wait_for_source(router, source_id, true).await?;
-    apply(1, 2).await?;
-    wait_for_fetch(router, &PROMPT_A, &[]).await?;
-    apply(2, 2).await?;
-    wait_for_fetch(router, &PROMPT_A, full).await?;
-
-    // An unchanged newer cut renews the lease. After expiry, only another
-    // newer cut can repopulate the prefix.
-    tokio::time::sleep(Duration::from_millis(2700)).await;
-    apply(3, 2).await?;
-    tokio::time::sleep(Duration::from_millis(2700)).await;
-    wait_for_fetch(router, &PROMPT_A, full).await?;
-    wait_for_fetch(router, &PROMPT_A, &[]).await?;
-    apply(3, 2).await?;
-    wait_for_fetch(router, &PROMPT_A, &[]).await?;
-    apply(4, 2).await?;
-    wait_for_fetch(router, &PROMPT_A, full).await?;
-
-    source.shutdown().await?;
-    wait_for_source(router, source_id, false).await?;
-    wait_for_fetch(router, &PROMPT_A, full).await?;
-    apply(7, 1).await?;
-    apply(6, 2).await?;
-    wait_for_fetch(router, &PROMPT_A, root).await?;
-
-    let replacement = start_owner(
-        &endpoint,
-        "source-replacement",
-        source_id,
-        PREFILL_OWNER,
-        WorkerType::Prefill,
-    )
-    .await?;
-    assert_ne!(source_publisher, replacement.status().identity.publisher_id);
-    replacement
-        .publish(normalized_source_event(source_id)?)
-        .await?;
-    wait_for_source(router, source_id, true).await?;
-    apply(8, 2).await?;
-    wait_for_fetch(router, &PROMPT_A, root).await?;
-
-    let recovered = start_router(&endpoint).await?;
-    wait_for_source(&recovered.router, source_id, true).await?;
-    replacement.shutdown().await?;
-    let cold = start_router(&endpoint).await?;
-    let cold = &cold.router;
-    apply_when_ready(cold, guard_id, publisher, || cut(8, 2)).await?;
-    wait_for_fetch(cold, &PROMPT_A, &[]).await?;
-
-    guard.shutdown().await?;
-    let restarted = start_owner(
-        &endpoint,
-        "restarted-guard",
-        guard_id,
-        RESTARTED_A,
-        WorkerType::Aggregated,
-    )
-    .await?;
-    let restarted_publisher = restarted.status().identity.publisher_id;
-    assert_ne!(publisher, restarted_publisher);
-    apply_when_ready(cold, guard_id, restarted_publisher, || {
-        GuardResidencySnapshot {
-            guard_incarnation: "restarted-guard".into(),
-            sequence: 1,
-            sources: vec![],
-        }
-    })
-    .await?;
-    assert!(
-        cold.apply_guard_residency_snapshot(guard_id, publisher, cut(8, 2))
-            .await
-            .is_err()
-    );
-    restarted.shutdown().await?;
-    Ok(())
 }

@@ -25,7 +25,6 @@ dynamo-kv-hashing = { workspace = true }
 dynamo-kv-hints = { workspace = true }
 dynamo-kv-indexer = { workspace = true }
 dynamo-kv-router = { workspace = true, features = ["ingest-zmq"] }
-dynamo-kv-state-agent = { workspace = true }
 dynamo-lora = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }
@@ -60,6 +59,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+dynamo-kv-state-agent = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-kv-router = { workspace = true, features = ["testing"] }
 dynamo-preprocessor = { workspace = true }
