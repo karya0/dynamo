@@ -18,7 +18,9 @@ mod worker_query;
 mod worker_query_state;
 mod worker_query_transport;
 
-pub use state_agent::guard_residency::{GuardResidencyPrefix, GuardResidencySnapshot};
+pub use state_agent::guard_residency::{
+    GuardResidencyIngress, GuardResidencyPrefix, GuardResidencySnapshot,
+};
 pub(crate) use state_agent::start_state_agent_router;
 pub(crate) use subscriber::{KvEventSubscriptionHandle, start_subscriber};
 pub use subscriber::{RecoverySupervisor, start_target_subscriber};

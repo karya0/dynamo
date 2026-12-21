@@ -1168,16 +1168,19 @@ impl ThreadPoolIndexer<crate::LowerTierIndexer> {
             ),
             ResidencyOwner::CacheOwner(cache_owner) => self.cache_owner_thread_idx(cache_owner),
         };
-        let event = self
+        let prefix = self
             .cache_residency_task(source_lane, |reply| CacheResidencyTask::Resolve {
                 source,
-                owner,
                 native_hashes: native_hashes.to_vec(),
                 reply,
             })
             .await?;
         self.cache_residency_task(self.cache_owner_thread_idx(owner), |reply| {
-            CacheResidencyTask::Add { event, reply }
+            CacheResidencyTask::Add {
+                owner,
+                prefix,
+                reply,
+            }
         })
         .await
     }

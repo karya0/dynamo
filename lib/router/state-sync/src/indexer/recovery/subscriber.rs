@@ -421,10 +421,11 @@ pub async fn start_subscriber(
     )
     .await;
     let (membership_watch, state_completion, guard_ingress) = match state_router {
-        Ok(state_router) => {
-            let (membership, completion, ingress) = state_router.into_parts();
-            (membership, completion, Some(ingress))
-        }
+        Ok(state_router) => (
+            state_router.legacy_membership,
+            state_router.completion,
+            Some(state_router.guard_ingress),
+        ),
         Err(error) => {
             tracing::warn!(
                 %error,

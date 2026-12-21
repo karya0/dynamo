@@ -12,16 +12,15 @@ use anyhow::Result;
 use dynamo_kv_indexer::host::SessionPrefixIndexer;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
-use dynamo_router_protocol::identity::{CacheOwnerId, RoutingPartitionId};
+use dynamo_router_protocol::identity::RoutingPartitionId;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::pipeline::ModeSelectors;
 use dynamo_scheduler::host::{IndexRegistry, KvEventIngress};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    GuardResidencySnapshot, Indexer, KvEventSourceRequirement, KvEventSubscriptionHandle,
+    GuardResidencyIngress, Indexer, KvEventSourceRequirement, KvEventSubscriptionHandle,
     ServedIndexerMode, ensure_served_indexer_service, start_subscriber,
 };
 use crate::membership::KvSourceMembershipWatch;
@@ -141,30 +140,9 @@ impl RuntimeIngress {
         &self.indexer
     }
 
-    /// The scope this router watches for local V2 cache owners.
-    pub fn guard_residency_endpoint(&self) -> Option<dynamo_runtime::protocols::EndpointId> {
-        self.subscription
-            .lock()
-            .as_ref()
-            .and_then(|subscription| subscription.guard_ingress.as_ref())
-            .map(|ingress| ingress.endpoint().clone())
-    }
-
-    /// Applies an authenticated inventory cut from a Guard bound to this partition.
-    /// For a file-backed cut, pass the original freshness deadline.
-    pub async fn apply_guard_residency_snapshot(
-        &self,
-        owner: CacheOwnerId,
-        snapshot: GuardResidencySnapshot,
-        fresh_until: Option<Instant>,
-    ) -> Result<()> {
-        let ingress = self
-            .subscription
-            .lock()
-            .as_ref()
-            .and_then(|subscription| subscription.guard_ingress.clone())
-            .ok_or_else(|| anyhow::anyhow!("Guard snapshots require local V2 KV event ingress"))?;
-        ingress.submit(owner, snapshot, fresh_until).await
+    /// The guarded V2 snapshot ingress for this routing partition.
+    pub fn guard_residency_ingress(&self) -> Option<GuardResidencyIngress> {
+        self.subscription.lock().as_ref()?.guard_ingress.clone()
     }
 
     #[cfg(any(test, feature = "testing"))]

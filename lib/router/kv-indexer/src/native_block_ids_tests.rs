@@ -199,7 +199,7 @@ async fn native_cache_owner_aliases_survive_worker_reset_and_dump() {
 }
 
 #[tokio::test]
-async fn residency_only_events_need_source_prefix_then_outlive_source() {
+async fn copied_residency_survives_source_reset_and_removes_by_native_id() {
     for translate in [false, true] {
         let owner = crate::testing::cache_owner();
         let worker = WorkerWithDpRank::new(13, 0);
@@ -209,42 +209,71 @@ async fn residency_only_events_need_source_prefix_then_outlive_source() {
         if translate {
             normalizer.translate_native_block_ids();
         }
-        let event = routed(&mut normalizer, worker, store(&[501, 502], "CPU"));
-        let fork = routed(
-            &mut normalizer,
-            worker,
-            on(stored(Some(501), &[block(503, text(300))]), "CPU"),
-        );
-        let chain = routing_chain(&event);
-        let hashes = [
-            ExternalSequenceBlockHash(501),
-            ExternalSequenceBlockHash(502),
-        ];
+        let [root, suffix, fork] = [501, 502, 503].map(ExternalSequenceBlockHash);
+        let hashes = [root, suffix];
+        let copy = |hashes| index.add_cache_owner_residency(source, owner, hashes);
         assert!(matches!(
-            index
-                .add_cache_owner_residency(source, owner, &hashes)
-                .await,
+            copy(&hashes).await,
             Err(crate::KvRouterError::BlockNotFound)
         ));
 
+        let event = routed(&mut normalizer, worker, store(&[501, 502], "CPU"));
+        let chain = routing_chain(&event);
         apply(&index, event).await;
-        apply(&index, fork).await;
+        apply(
+            &index,
+            routed(
+                &mut normalizer,
+                worker,
+                on(stored(Some(501), &[block(503, text(300))]), "CPU"),
+            ),
+        )
+        .await;
+        let branched = [root, suffix, fork];
+        for invalid in [&hashes[1..], &branched] {
+            assert!(matches!(
+                copy(invalid).await,
+                Err(crate::KvRouterError::BlockNotFound)
+            ));
+        }
+        let reversed = [suffix, root];
+        copy(&reversed).await.unwrap();
+        index
+            .reset_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
+            .await
+            .unwrap();
+        let dest =
+            KvTransferCandidateSource::CacheOwner(ResidencyOwner::cache_owner(owner).compact_key());
+        assert_eq!(native(&index, dest, &chain).unwrap(), [501, 502]);
         assert!(matches!(
-            index
-                .add_cache_owner_residency(source, owner, &hashes[1..])
-                .await,
+            copy(&hashes).await,
             Err(crate::KvRouterError::BlockNotFound)
         ));
-        assert!(matches!(
-            index
-                .add_cache_owner_residency(
-                    source,
-                    owner,
-                    &[hashes[0], hashes[1], ExternalSequenceBlockHash(503)],
-                )
-                .await,
-            Err(crate::KvRouterError::BlockNotFound)
-        ));
+
+        // Translation elsewhere must not retag the existing native-only owner.
+        normalizer.translate_native_block_ids();
+        let other = WorkerWithDpRank::new(99, 0);
+        apply(
+            &index,
+            routed(&mut normalizer, other, store(&[701, 702], "CPU")),
+        )
+        .await;
+        index
+            .remove_cache_owner_residency(owner, &[suffix])
+            .await
+            .unwrap();
+        let retained = index
+            .dump_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| event.state_source == Some(owner))
+            .unwrap();
+        assert_eq!(routing_chain(&retained), chain[..1]);
+        index
+            .remove_cache_owner_residency(owner, &hashes)
+            .await
+            .unwrap();
         assert!(
             index
                 .dump_events()
@@ -253,118 +282,7 @@ async fn residency_only_events_need_source_prefix_then_outlive_source() {
                 .iter()
                 .all(|event| event.state_source != Some(owner))
         );
-        index
-            .add_cache_owner_residency(source, owner, &[hashes[1], hashes[0]])
-            .await
-            .unwrap();
-        index
-            .add_cache_owner_residency(source, owner, &hashes)
-            .await
-            .unwrap();
-        index
-            .reset_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
-            .await
-            .unwrap();
-
-        let dest =
-            KvTransferCandidateSource::CacheOwner(ResidencyOwner::cache_owner(owner).compact_key());
-        assert_eq!(native(&index, dest, &chain).unwrap(), [501, 502]);
-        assert!(matches!(
-            index
-                .add_cache_owner_residency(source, owner, &hashes)
-                .await,
-            Err(crate::KvRouterError::BlockNotFound)
-        ));
-        index
-            .remove_cache_owner_residency(owner, &[ExternalSequenceBlockHash(999), hashes[1]])
-            .await
-            .unwrap();
-        index
-            .remove_cache_owner_residency(owner, &hashes[1..])
-            .await
-            .unwrap();
-        let retained = index.dump_events().await.unwrap();
-        assert_eq!(retained.len(), 1);
-        assert_eq!(retained[0].state_source, Some(owner));
-        assert_eq!(routing_chain(&retained[0]), chain[..1]);
-
-        if !translate {
-            // Another owner starting to translate cannot change how this
-            // native-only owner identifies its previously accepted blocks.
-            normalizer.translate_native_block_ids();
-            let other = WorkerWithDpRank::new(99, 0);
-            apply(
-                &index,
-                routed(&mut normalizer, other, store(&[701, 702], "CPU")),
-            )
-            .await;
-            index
-                .remove_cache_owner_residency(owner, &[hashes[1]])
-                .await
-                .unwrap();
-            index
-                .remove_cache_owner_residency(owner, &[hashes[0]])
-                .await
-                .unwrap();
-            assert!(
-                index
-                    .dump_events()
-                    .await
-                    .unwrap()
-                    .iter()
-                    .all(|event| event.state_source != Some(owner))
-            );
-        }
     }
-}
-
-#[tokio::test]
-async fn residency_only_events_can_copy_from_a_detached_cache_owner() {
-    use dynamo_router_protocol::identity::{CacheOwnerId, IdentitySource, StableDpSlotId};
-
-    let source = crate::testing::cache_owner();
-    let dest = CacheOwnerId::new(
-        source.pool(),
-        StableDpSlotId::new([5; 16], IdentitySource::Explicit),
-    );
-    let worker = WorkerWithDpRank::new(13, 0);
-    let index = create_indexer(BLOCK as u32, 2);
-    let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32);
-    normalizer.translate_native_block_ids();
-    let mut event = routed(&mut normalizer, worker, store(&[601, 602], "CPU"));
-    let chain = routing_chain(&event);
-    event.residency_domain = WireResidencyDomain::explicit(ResidencyDomain::CacheOwner);
-    event.state_source = Some(source);
-    apply(&index, event).await;
-
-    let hashes = [
-        ExternalSequenceBlockHash(601),
-        ExternalSequenceBlockHash(602),
-    ];
-    index
-        .add_cache_owner_residency(ResidencyOwner::cache_owner(source), dest, &hashes)
-        .await
-        .unwrap();
-    apply(
-        &index,
-        RouterEvent::with_cache_owner(
-            0,
-            KvCacheEvent {
-                dp_rank: 0,
-                event_id: 1,
-                data: KvCacheEventData::Cleared,
-            },
-            StorageTier::HostPinned,
-            source,
-        ),
-    )
-    .await;
-    let source_key =
-        KvTransferCandidateSource::CacheOwner(ResidencyOwner::cache_owner(source).compact_key());
-    let dest_key =
-        KvTransferCandidateSource::CacheOwner(ResidencyOwner::cache_owner(dest).compact_key());
-    assert!(native(&index, source_key, &chain).is_none());
-    assert_eq!(native(&index, dest_key, &chain).unwrap(), [601, 602]);
 }
 
 #[tokio::test]

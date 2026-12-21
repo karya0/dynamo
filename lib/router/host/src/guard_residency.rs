@@ -12,11 +12,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use dynamo_kv_events::residency::ResidencyOwner;
 use dynamo_kv_indexer::{ResidencyOwnerKeyExt, RouterHintSourceMetadata};
-use dynamo_kv_state_agent::{
-    KvStateAgentSlotConfig, StandaloneCacheOwner, StandaloneCacheOwnerConfig,
-};
-use dynamo_router_protocol::{identity::CacheOwnerId, worker_type::WorkerType};
-use dynamo_runtime::{CancellationToken, component::Endpoint, protocols::EndpointId};
+use dynamo_kv_state_agent::{KvStateAgentSlotConfig, StandaloneCacheOwner};
+use dynamo_router_protocol::worker_type::WorkerType;
+use dynamo_runtime::{CancellationToken, component::Endpoint};
 use dynamo_state_sync::{
     indexer::{GuardResidencySnapshot, RuntimeIngress},
     membership::kv_state_agent::RouterHintAdvertisement,
@@ -42,60 +40,61 @@ const MAX_CUT_BYTES: u64 = 4 * 1024 * 1024;
 /// so mixed-version operation is unsupported when this option is enabled.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GuardResidencyConfig {
-    pub endpoint: String,
-    pub model_name: String,
-    pub block_size: u32,
+struct GuardResidencyConfig {
+    endpoint: String,
+    model_name: String,
+    block_size: u32,
     /// A canonical Dynamo CacheOwnerId in the producer's indexer domain.
-    pub owner_id: String,
-    pub control_endpoint: String,
-    pub snapshot_path: PathBuf,
+    owner_id: String,
+    control_endpoint: String,
+    snapshot_path: PathBuf,
     #[serde(default)]
-    pub topology_domains: HashMap<String, String>,
+    topology_domains: HashMap<String, String>,
 }
 
-impl GuardResidencyConfig {
-    pub(crate) async fn from_env(
-        endpoint: &Endpoint,
-        model_name: Option<&str>,
-    ) -> Result<Option<Self>> {
-        let Some(path) = std::env::var_os(CONFIG_ENV) else {
-            return Ok(None);
-        };
-        let path = PathBuf::from(path);
-        ensure!(
-            path.is_absolute(),
-            "{CONFIG_ENV} must name an absolute path"
-        );
-        let file = File::open(&path)
-            .await
-            .with_context(|| format!("opening {CONFIG_ENV}"))?;
-        let config: Self = serde_json::from_slice(&read_limited(file, 16 * 1024).await?)
-            .with_context(|| format!("reading {CONFIG_ENV}"))?;
-        Ok((config.endpoint == endpoint.id().to_string()
-            && Some(config.model_name.as_str()) == model_name)
-            .then_some(config))
-    }
-
-    pub(crate) fn validate(&self) -> Result<CacheOwnerId> {
-        ensure!(
-            self.snapshot_path.is_absolute() && !self.control_endpoint.is_empty(),
-            "Guard requires an absolute snapshot path and a control endpoint"
-        );
-        self.owner_id
-            .parse()
-            .context("invalid Guard cache owner ID")
-    }
-}
-
-pub(crate) fn start(
-    config: GuardResidencyConfig,
-    owner_id: CacheOwnerId,
-    endpoint: Endpoint,
-    state_endpoint: EndpointId,
-    ingress: Arc<RuntimeIngress>,
+pub(super) async fn start_if_configured(
+    endpoint: &Endpoint,
+    model_name: Option<&str>,
+    worker_type: WorkerType,
+    block_size: u32,
+    ingress: Option<&Arc<RuntimeIngress>>,
     cancel: CancellationToken,
-) {
+) -> Result<()> {
+    let Some(path) = std::env::var_os(CONFIG_ENV).map(PathBuf::from) else {
+        return Ok(());
+    };
+    ensure!(
+        path.is_absolute(),
+        "{CONFIG_ENV} must name an absolute path"
+    );
+    let file = File::open(&path).await.context("opening Guard config")?;
+    let config: GuardResidencyConfig =
+        serde_json::from_slice(&read_limited(file, 16 * 1024).await?)
+            .context("invalid Guard config")?;
+    if config.endpoint != endpoint.id().to_string()
+        || Some(config.model_name.as_str()) != model_name
+    {
+        return Ok(());
+    }
+    ensure!(
+        worker_type == WorkerType::Aggregated
+            && config.block_size == block_size
+            && !config.model_name.is_empty(),
+        "Guard configuration requires the matching aggregated endpoint, model and block size"
+    );
+    ensure!(
+        config.snapshot_path.is_absolute() && !config.control_endpoint.is_empty(),
+        "Guard requires an absolute snapshot path and a control endpoint"
+    );
+    let owner_id = config
+        .owner_id
+        .parse()
+        .context("invalid Guard cache owner ID")?;
+    let ingress = ingress
+        .and_then(|runtime| runtime.guard_residency_ingress())
+        .context("Guard snapshots require local V2 KV event ingress")?;
+    let state_endpoint = ingress.endpoint().clone();
+    let endpoint = endpoint.clone();
     let started = SystemTime::now();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(POLL_INTERVAL);
@@ -111,7 +110,7 @@ pub(crate) fn start(
                 _ = interval.tick() => {},
             }
             let result: Result<()> = async {
-                let Some((mut cut, fresh_until)) = read_cut(&config.snapshot_path, started).await?
+                let Some((cut, fresh_until)) = read_cut(&config.snapshot_path, started).await?
                 else {
                     return Ok(());
                 };
@@ -119,10 +118,10 @@ pub(crate) fn start(
                     if !observe_startup_cut(&mut candidate, &cut) {
                         return Ok(());
                     }
-                    let source = StandaloneCacheOwner::start(StandaloneCacheOwnerConfig {
-                        endpoint: endpoint.clone(),
-                        kv_state_endpoint: state_endpoint.clone(),
-                        slot: KvStateAgentSlotConfig {
+                    let source = StandaloneCacheOwner::start(
+                        endpoint.clone(),
+                        state_endpoint.clone(),
+                        KvStateAgentSlotConfig {
                             cache_owner_id: owner_id,
                             global_dp_rank: 0,
                             router_hint_source: RouterHintAdvertisement::new(
@@ -135,10 +134,10 @@ pub(crate) fn start(
                                 true,
                             ),
                         },
-                        kv_block_size: config.block_size,
-                    })
+                        config.block_size,
+                    )
                     .await?;
-                    let publisher = source.status().identity.publisher_id.to_string();
+                    let publisher = source.status().identity.publisher_id;
                     let key = ResidencyOwner::cache_owner(owner_id).compact_key();
                     tracing::info!(
                         %owner_id,
@@ -158,10 +157,9 @@ pub(crate) fn start(
                     "Guard incarnation changed; restart the configured router to rebind"
                 );
                 if cut.sequence > applied_sequence {
-                    cut.guard_incarnation.clone_from(publisher);
                     let sequence = cut.sequence;
                     ingress
-                        .apply_guard_residency_snapshot(owner_id, cut, Some(fresh_until))
+                        .submit(owner_id, *publisher, cut, Some(fresh_until))
                         .await?;
                     applied_sequence = sequence;
                 }
@@ -182,6 +180,7 @@ pub(crate) fn start(
             tracing::warn!(%owner_id, %error, "Failed to shut down detached Guard cache owner");
         }
     });
+    Ok(())
 }
 
 fn observe_startup_cut(
@@ -260,49 +259,26 @@ mod tests {
     async fn accepts_only_fresh_complete_bounded_cuts() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("snapshot.json");
-        let next = directory.path().join("next.json");
+        let now = SystemTime::now() - Duration::from_millis(100);
         tokio::fs::write(
             &path,
-            br#"{"guard_incarnation":"old","sequence":10,"sources":[]}"#,
-        )
-        .await?;
-        let now = SystemTime::now();
-        assert!(read_cut(&path, now).await?.is_none());
-        assert!(
-            read_cut(&path, now - Duration::from_secs(20))
-                .await?
-                .is_some()
-        );
-        std::fs::File::options()
-            .write(true)
-            .open(&path)?
-            .set_modified(now - Duration::from_secs(10))?;
-        assert!(
-            read_cut(&path, now - Duration::from_secs(20))
-                .await?
-                .is_none()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        tokio::fs::write(
-            &next,
             br#"{"guard_incarnation":"current","sequence":1,"sources":[]}"#,
         )
         .await?;
-        tokio::fs::rename(&next, &path).await?;
-        let (cut, _) = read_cut(&path, now).await?.context("fresh cut missing")?;
-        assert_eq!(cut.guard_incarnation, "current");
-        assert_eq!(cut.sequence, 1);
+        let (mut cut, _) = read_cut(&path, now).await?.context("fresh cut missing")?;
+        assert!(read_cut(&path, SystemTime::now()).await?.is_none());
         let mut candidate = None;
         assert!(!observe_startup_cut(&mut candidate, &cut));
         assert!(!observe_startup_cut(&mut candidate, &cut));
-        let mut cut = cut;
         cut.guard_incarnation = "replacement".into();
         assert!(!observe_startup_cut(&mut candidate, &cut));
         cut.sequence += 1;
         assert!(observe_startup_cut(&mut candidate, &cut));
-        let oversized = File::create(&next).await?;
-        oversized.set_len(MAX_CUT_BYTES + 1).await?;
-        tokio::fs::rename(&next, &path).await?;
+        let file = std::fs::File::options().write(true).open(&path)?;
+        file.set_modified(now - MAX_CUT_AGE)?;
+        assert!(read_cut(&path, now - MAX_CUT_AGE).await?.is_none());
+        file.set_len(MAX_CUT_BYTES + 1)?;
+        file.set_modified(SystemTime::now())?;
         assert!(read_cut(&path, now).await.is_err());
         Ok(())
     }

@@ -14,10 +14,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Instant,
 };
 
@@ -94,7 +91,6 @@ pub mod session_affinity;
 mod test_utils;
 
 pub use encoder_router::EncoderRouter;
-pub use guard_residency::GuardResidencyConfig;
 pub use managed::ManagedKvRouter;
 pub use prefill_router::PrefillRouter;
 pub use routing_host::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
@@ -824,8 +820,6 @@ pub struct KvRouter {
     client: Client,
     lookahead_tokens: u32,
     ingress: Option<Arc<indexer::RuntimeIngress>>,
-    worker_type: WorkerType,
-    guard_residency_started: AtomicBool,
     tracking_hash: TrackingHashContext,
     tracking_model_name: String,
     approximate_lru_ranks: ApproximateLruRanks,
@@ -1166,8 +1160,17 @@ impl KvRouter {
         // release bookings.
         replica_ingress.start().await?;
         tracing::info!("KV Routing initialized");
+        guard_residency::start_if_configured(
+            &endpoint,
+            model_name.as_deref(),
+            worker_type,
+            block_size,
+            runtime_ingress.as_ref(),
+            cancellation_token.child_token(),
+        )
+        .await?;
         let cancellation_token = cancellation_guard.disarm();
-        let router = Self {
+        Ok(Self {
             admission_policy,
             indexer,
             selection,
@@ -1180,8 +1183,6 @@ impl KvRouter {
             client,
             lookahead_tokens,
             ingress: runtime_ingress,
-            worker_type,
-            guard_residency_started: AtomicBool::new(false),
             tracking_hash,
             tracking_model_name,
             approximate_lru_ranks,
@@ -1189,13 +1190,7 @@ impl KvRouter {
             shared_cache,
             teardown_task_guard: None,
             session_prefix_index,
-        };
-        if let Some(config) =
-            GuardResidencyConfig::from_env(&endpoint, model_name.as_deref()).await?
-        {
-            router.start_guard_residency(config)?;
-        }
-        Ok(router)
+        })
     }
 
     /// Attach a request classifier before placing this router into service.
@@ -1292,50 +1287,18 @@ impl KvRouter {
         &self.indexer
     }
 
-    /// Attach the opt-in file reader for this router's detached cache owner.
-    pub fn start_guard_residency(&self, config: GuardResidencyConfig) -> Result<()> {
-        let endpoint = &self.client.endpoint;
-        anyhow::ensure!(
-            config.endpoint == endpoint.id().to_string()
-                && !config.model_name.is_empty()
-                && config.model_name == self.tracking_model_name
-                && config.block_size == self.block_size
-                && self.worker_type == WorkerType::Aggregated,
-            "Guard configuration requires the matching aggregated endpoint, model and block size"
-        );
-        let ingress = self
-            .ingress
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Guard snapshots require local KV ingress"))?;
-        let state_endpoint = ingress
-            .guard_residency_endpoint()
-            .ok_or_else(|| anyhow::anyhow!("Guard snapshots require local V2 KV event ingress"))?;
-        let owner = config.validate()?;
-        anyhow::ensure!(
-            !self.guard_residency_started.swap(true, Ordering::Relaxed),
-            "Guard residency is already configured"
-        );
-        guard_residency::start(
-            config,
-            owner,
-            endpoint.clone(),
-            state_endpoint,
-            Arc::clone(ingress),
-            self.cancellation_token.child_token(),
-        );
-        Ok(())
-    }
-
     /// Applies a trusted standalone Guard inventory cut outside the request path.
     pub async fn apply_guard_residency_snapshot(
         &self,
         owner: CacheOwnerId,
+        publisher: u64,
         snapshot: indexer::GuardResidencySnapshot,
     ) -> Result<()> {
         self.ingress
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Guard snapshots require local KV ingress"))?
-            .apply_guard_residency_snapshot(owner, snapshot, None)
+            .and_then(|runtime| runtime.guard_residency_ingress())
+            .ok_or_else(|| anyhow::anyhow!("Guard snapshots require local V2 KV event ingress"))?
+            .submit(owner, publisher, snapshot, None)
             .await
     }
 

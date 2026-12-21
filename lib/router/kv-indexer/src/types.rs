@@ -336,16 +336,22 @@ pub enum WorkerTask {
     Terminate,
 }
 
+/// A root-aligned prefix resolved on its source lane.
+pub struct ResolvedResidency {
+    pub(crate) store: KvCacheStoreData,
+    pub(crate) aliases: Option<Vec<dynamo_kv_events::event::BlockIdMapping>>,
+}
+
 /// In-process mutations and reads of the host-tier residency index.
 pub enum CacheResidencyTask {
     Resolve {
         source: ResidencyOwner,
-        owner: CacheOwnerId,
         native_hashes: Vec<ExternalSequenceBlockHash>,
-        reply: oneshot::Sender<Result<RouterEvent, KvRouterError>>,
+        reply: oneshot::Sender<Result<ResolvedResidency, KvRouterError>>,
     },
     Add {
-        event: RouterEvent,
+        owner: CacheOwnerId,
+        prefix: ResolvedResidency,
         reply: oneshot::Sender<Result<(), KvRouterError>>,
     },
     Remove {

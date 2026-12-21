@@ -28,7 +28,7 @@ const MAX_HASHES: usize = 16_384;
 /// (with its next sequence) periodically, even when residency is unchanged.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GuardResidencySnapshot {
-    /// Decimal Dynamo publisher ID of the destination cache owner.
+    /// Physical Guard identity. The file reader binds it to a Dynamo publisher.
     pub guard_incarnation: String,
     pub sequence: u64,
     pub sources: Vec<GuardResidencyPrefix>,
@@ -58,7 +58,7 @@ struct GuardCut {
     sequence: u64,
     prefixes: Vec<Prefix>,
     deadline: Instant,
-    fresh_until: Option<Instant>,
+    admission_deadline: Instant,
 }
 
 pub(in crate::indexer) struct GuardResidencyCommand {
@@ -67,7 +67,7 @@ pub(in crate::indexer) struct GuardResidencyCommand {
 }
 
 #[derive(Clone)]
-pub(in crate::indexer) struct GuardResidencyIngress {
+pub struct GuardResidencyIngress {
     endpoint: EndpointId,
     commands: mpsc::Sender<GuardResidencyCommand>,
 }
@@ -78,21 +78,20 @@ impl GuardResidencyIngress {
         (Self { endpoint, commands }, rx)
     }
 
-    pub(in crate::indexer) fn endpoint(&self) -> &EndpointId {
+    pub fn endpoint(&self) -> &EndpointId {
         &self.endpoint
     }
 
-    pub(in crate::indexer) async fn submit(
+    /// Submit a cut already authenticated and bound to its Dynamo publisher.
+    pub async fn submit(
         &self,
         owner: CacheOwnerId,
+        publisher: u64,
         snapshot: GuardResidencySnapshot,
         fresh_until: Option<Instant>,
     ) -> Result<()> {
         let deadline = Instant::now() + LEASE;
-        let publisher = snapshot
-            .guard_incarnation
-            .parse()
-            .context("invalid Guard publisher ID")?;
+        let admission_deadline = fresh_until.unwrap_or(deadline).min(deadline);
         ensure!(
             snapshot.sequence > 0,
             "Guard snapshot sequence must be positive"
@@ -134,7 +133,7 @@ impl GuardResidencyIngress {
                     sequence: snapshot.sequence,
                     prefixes,
                     deadline,
-                    fresh_until,
+                    admission_deadline,
                 },
                 reply,
             })
@@ -222,7 +221,7 @@ mod tests {
         };
         let result = tokio::select! {
             _ = commands.recv() => panic!("another domain entered the Guard queue"),
-            result = ingress.submit(owner, snapshot, None) => result,
+            result = ingress.submit(owner, 15, snapshot, None) => result,
         };
         assert!(
             result
@@ -248,48 +247,37 @@ impl GuardResidencies {
             .collect()
     }
 
-    /// Stops advertising the overlay on expiry or before native recovery.
-    /// Keep the high-water mark for the same incarnation even after expiry.
+    /// Stop advertising on expiry or before native recovery. Keep the sequence
+    /// high-water mark until a different publisher takes over the owner.
     pub(super) async fn withdraw(
         &mut self,
         owner: CacheOwnerId,
         indexer: &Indexer,
-        runtime: &HashMap<CacheOwnerId, OwnerRuntime>,
+        target: Option<&OwnerRuntime>,
+        projection: Option<&SharedFence>,
     ) -> Result<()> {
         let Some(state) = self.0.get_mut(&owner) else {
             return Ok(());
         };
-        if state.deadline.is_some()
-            && runtime.get(&owner).and_then(|state| state.publisher_id) == Some(state.publisher)
-            && let Err(error) = clear_cache_owner(indexer, owner, 0).await
-        {
-            state.deadline = Some(Instant::now() + Duration::from_secs(1));
-            return Err(error);
+        if let Some(target) = target.filter(|target| {
+            state.deadline.is_some() && target.publisher_id == Some(state.publisher)
+        }) {
+            let published = match projection {
+                Some(fence) => fence.lock().await.hide_guard(indexer, owner),
+                None => None,
+            };
+            if let Err(error) = clear_cache_owner(indexer, owner, 0).await {
+                state.deadline = Some(Instant::now() + Duration::from_secs(1));
+                return Err(error);
+            }
+            if let Some(fence) = projection {
+                fence
+                    .lock()
+                    .await
+                    .restore_guard(indexer, owner, target, published);
+            }
         }
         state.clear();
-        Ok(())
-    }
-
-    pub(super) async fn expire(
-        &mut self,
-        owner: CacheOwnerId,
-        indexer: &Indexer,
-        runtime: &HashMap<CacheOwnerId, OwnerRuntime>,
-        fence: &SharedFence,
-    ) -> Result<()> {
-        let Some(target) = runtime.get(&owner).filter(|target| {
-            self.0
-                .get(&owner)
-                .is_some_and(|snapshot| target.publisher_id == Some(snapshot.publisher))
-        }) else {
-            return self.withdraw(owner, indexer, runtime).await;
-        };
-        let published = fence.lock().await.hide_guard(indexer, owner);
-        self.withdraw(owner, indexer, runtime).await?;
-        fence
-            .lock()
-            .await
-            .restore_guard(indexer, owner, target, published);
         Ok(())
     }
 
@@ -321,7 +309,7 @@ impl GuardResidencies {
             sequence,
             mut prefixes,
             deadline,
-            fresh_until,
+            admission_deadline,
         } = cut;
         let target = runtime
             .get(&owner)
@@ -344,8 +332,6 @@ impl GuardResidencies {
                 && target_ingest.recovered_cursor == 0,
             "Guard snapshot requires a ready, empty V2 event source"
         );
-        let admission_deadline =
-            fresh_until.map_or(deadline, |fresh_until| fresh_until.min(deadline));
         ensure!(
             admission_deadline > Instant::now(),
             "Guard snapshot expired before admission"
@@ -475,32 +461,28 @@ impl GuardResidencies {
                 )
                 .await
             {
-                Ok(()) => {
-                    let source_current =
-                        fence.lock().await.revision(&source) == source_state.revision;
-                    if source_current {
-                        state
-                            .admitted
-                            .extend(prefix.hashes.into_iter().map(|hash| (hash, prefix.origin)));
-                    } else {
-                        let rollback: Vec<_> = prefix
-                            .hashes
-                            .into_iter()
-                            .filter(|hash| !state.admitted.contains_key(hash))
-                            .collect();
-                        indexer
-                            .remove_cache_owner_residency(owner, &rollback)
-                            .await
-                            .inspect_err(|_| retire(&mut target_ingest))?;
-                    }
-                }
-                // A cold router, partial physical prefix or prior eviction can
-                // leave gaps. Another independently confirmed prefix can still
-                // resolve. The next full snapshot can retry any misses.
-                Err(dynamo_kv_indexer::host::KvRouterError::BlockNotFound) => {}
+                Ok(()) => {}
+                // A later full inventory can retry unresolved prefixes.
+                Err(dynamo_kv_indexer::host::KvRouterError::BlockNotFound) => continue,
                 Err(error) => {
-                    tracing::warn!(%owner, %source, %error, "Guard prefix admission failed")
+                    tracing::warn!(%owner, %source, %error, "Guard prefix admission failed");
+                    continue;
                 }
+            }
+            if fence.lock().await.revision(&source) == source_state.revision {
+                state
+                    .admitted
+                    .extend(prefix.hashes.into_iter().map(|hash| (hash, prefix.origin)));
+            } else {
+                let rollback: Vec<_> = prefix
+                    .hashes
+                    .into_iter()
+                    .filter(|hash| !state.admitted.contains_key(hash))
+                    .collect();
+                indexer
+                    .remove_cache_owner_residency(owner, &rollback)
+                    .await
+                    .inspect_err(|_| retire(&mut target_ingest))?;
             }
         }
 

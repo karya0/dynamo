@@ -574,21 +574,9 @@ enum OwnerRecoveryResult {
 
 /// Router-owned state-agent work plus the filtered legacy source view.
 pub(crate) struct KvStateRouterHandle {
-    pub(crate) legacy_membership: KvSourceMembershipWatch,
-    completion: oneshot::Receiver<()>,
-    guard_ingress: GuardResidencyIngress,
-}
-
-impl KvStateRouterHandle {
-    pub(super) fn into_parts(
-        self,
-    ) -> (
-        KvSourceMembershipWatch,
-        oneshot::Receiver<()>,
-        GuardResidencyIngress,
-    ) {
-        (self.legacy_membership, self.completion, self.guard_ingress)
-    }
+    pub(super) legacy_membership: KvSourceMembershipWatch,
+    pub(super) completion: oneshot::Receiver<()>,
+    pub(super) guard_ingress: GuardResidencyIngress,
 }
 
 pub(crate) async fn start_state_agent_router(
@@ -981,7 +969,10 @@ async fn run_state_agent_router(
             }
             Input::GuardExpiry => {
                 for owner in guards.expired_owners() {
-                    if let Err(error) = guards.expire(owner, &indexer, &runtime, &fence).await {
+                    if let Err(error) = guards
+                        .withdraw(owner, &indexer, runtime.get(&owner), Some(&fence))
+                        .await
+                    {
                         tracing::warn!(%owner, %error, "Failed to expire Guard inventory");
                         fence
                             .lock()
@@ -1086,22 +1077,23 @@ async fn run_state_agent_router(
         let Some(transport) = transport.as_ref() else {
             continue;
         };
-        let mut owners = dirty.take(&runtime, &sources, &attachments);
-        let mut blocked_guards = Vec::new();
-        for owner in &owners {
-            if let Err(error) = guards.withdraw(*owner, &indexer, &runtime).await {
+        let mut owners = HashSet::new();
+        let mut retry_guard_clear = false;
+        for owner in dirty.take(&runtime, &sources, &attachments) {
+            if let Err(error) = guards
+                .withdraw(owner, &indexer, runtime.get(&owner), None)
+                .await
+            {
                 tracing::warn!(%owner, %error, "Failed to withdraw Guard inventory before recovery");
                 fence
                     .lock()
                     .await
-                    .invalidate(&indexer, &Affected::Owners(HashSet::from([*owner])));
+                    .invalidate(&indexer, &Affected::Owners(HashSet::from([owner])));
                 retries.all.schedule();
-                blocked_guards.push(*owner);
+                retry_guard_clear = true;
+            } else {
+                owners.insert(owner);
             }
-        }
-        let retry_guard_clear = !blocked_guards.is_empty();
-        for owner in blocked_guards {
-            owners.remove(&owner);
         }
         let membership_snapshot = membership.borrow().clone();
         let Some(schedule_generation) = next_recovery_schedule.checked_add(1) else {
@@ -2638,6 +2630,7 @@ mod tests {
             ingress
                 .submit(
                     guard,
+                    41,
                     guard_residency::GuardResidencySnapshot {
                         guard_incarnation: "41".into(),
                         sequence: 1,

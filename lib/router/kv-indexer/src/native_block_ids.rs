@@ -176,15 +176,24 @@ impl NativeBlockIds {
         let Ok(owner) = event.residency_owner() else {
             return;
         };
+        self.update_aliases(owner, &update.stored, &update.removed);
+    }
+
+    pub(crate) fn update_aliases(
+        &self,
+        owner: ResidencyOwner,
+        stored: &[BlockIdMapping],
+        removed: &[ExternalSequenceBlockHash],
+    ) {
         let mut ids = self
             .sources
             .get_or_init(DashMap::default)
             .entry(source(owner))
             .or_default();
-        for native in &update.removed {
-            ids.remove(*native);
+        for &native in removed {
+            ids.remove(native);
         }
-        for mapping in &update.stored {
+        for mapping in stored {
             ids.insert(mapping);
         }
     }
