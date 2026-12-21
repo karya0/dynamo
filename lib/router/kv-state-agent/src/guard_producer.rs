@@ -4,10 +4,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use dynamo_kv_events::{
-    cursor::{CursorObservation, CursorState},
-    event::RouterEvent,
-};
+use dynamo_kv_events::event::RouterEvent;
 use dynamo_kv_indexer::host::RouterHintSourceMetadata;
 use dynamo_router_protocol::{identity::CacheOwnerId, worker_type::WorkerType};
 use dynamo_runtime::{
@@ -24,22 +21,15 @@ use crate::{
     guard_join::{GuardJoin, read_cut},
 };
 
-/// Configuration supplied by the deployment after discovering the seed Worker.
+/// Configuration for the Guard's local copy feed and standalone owner.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuardProducerConfig {
     copy_feed: PathBuf,
     kv_state_endpoint: String,
     owner_id: String,
-    guard_control_endpoint: String,
-    compatibility_digest: String,
     block_size: u32,
     rank: u32,
-    source_id: String,
-    source_publisher_id: u64,
-    source_worker_id: u64,
-    source_control_endpoint: String,
-    source_physical_incarnation: String,
 }
 
 pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig) -> Result<()> {
@@ -47,21 +37,11 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
         .owner_id
         .parse()
         .context("invalid Guard cache owner ID")?;
-    let source_id: CacheOwnerId = config
-        .source_id
-        .parse()
-        .context("invalid Worker cache owner ID")?;
     let kv_state_endpoint = EndpointId::from(config.kv_state_endpoint.as_str());
     ensure!(
         config.copy_feed.is_absolute()
             && config.block_size != 0
-            && owner_id != source_id
-            && owner_id.pool().indexer_domain() == source_id.pool().indexer_domain()
-            && kv_state_endpoint.namespace == endpoint.id().namespace
-            && !config.compatibility_digest.trim().is_empty()
-            && !config.guard_control_endpoint.is_empty()
-            && !config.source_control_endpoint.is_empty()
-            && !config.source_physical_incarnation.is_empty(),
+            && kv_state_endpoint.namespace == endpoint.id().namespace,
         "invalid Guard producer configuration"
     );
     let drt = endpoint.drt();
@@ -71,9 +51,7 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
             .await?
             .typed::<Vec<RouterEvent>>();
     let mut join = GuardJoin::default();
-    let mut publisher: Option<(StandaloneCacheOwner, String)> = None;
-    let mut sequence = 0;
-    let mut cursor = CursorState::default();
+    let mut publisher: Option<(StandaloneCacheOwner, String, String)> = None;
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tracing::info!(owner = %config.owner_id, "Guard producer subscribed");
@@ -83,26 +61,12 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
                 _ = cancel.cancelled() => break,
                 next = subscriber.next() => {
                     let (envelope, events) = next.context("Worker KV event stream ended")??;
-                    if envelope.publisher_id != config.source_publisher_id {
-                        continue;
-                    }
-                    for event in events {
-                        match cursor.observe(event.event.event_id) {
-                            CursorObservation::Stale { .. } => continue,
-                            CursorObservation::Gap { .. } => anyhow::bail!("Worker KV event cursor gap"),
-                            _ => cursor = cursor.advance_to(event.event.event_id),
-                        }
-                        ensure!(
-                            event.state_source == Some(source_id)
-                                && event.worker_id == config.source_worker_id
-                                && event.event.dp_rank == config.rank,
-                            "Worker event source identity changed"
-                        );
-                        join.observe(&event)?;
+                    for event in events.iter().filter(|event| event.event.dp_rank == config.rank) {
+                        join.observe(owner_id, envelope.publisher_id, event)?;
                     }
                 }
                 _ = poll.tick() => {
-                    let mut cut = match read_cut(&config.copy_feed).await {
+                    let cut = match read_cut(&config.copy_feed).await {
                         Ok(cut) => cut,
                         Err(error) if publisher.is_none() => {
                             tracing::debug!(%error, "Waiting for fresh Guard copy feed");
@@ -111,26 +75,14 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
                         Err(error) => return Err(error),
                     };
                     ensure!(
-                        cut.guard_endpoint == config.guard_control_endpoint
-                            && cut.compatibility_digest == config.compatibility_digest
+                        !cut.guard_endpoint.is_empty()
                             && !cut.guard_incarnation.is_empty()
-                            && cut.sequence >= sequence && cut.sequence != 0
-                            && publisher.as_ref().is_none_or(|(_, incarnation)| *incarnation == cut.guard_incarnation),
-                        "Guard copy feed identity or sequence changed"
+                            && publisher.as_ref().is_none_or(|(_, endpoint, incarnation)| {
+                                *endpoint == cut.guard_endpoint && *incarnation == cut.guard_incarnation
+                            }),
+                        "Guard copy feed identity changed"
                     );
-                    if cut.sequence == sequence {
-                        continue;
-                    }
-                    sequence = cut.sequence;
-                    let copies = match cut.sources.as_mut_slice() {
-                        [] => Vec::new(),
-                        [source] if source.matches_worker(
-                            source_id, config.source_publisher_id, &config.source_control_endpoint,
-                            &config.source_physical_incarnation, config.rank,
-                        ) => std::mem::take(&mut source.copies),
-                        _ => anyhow::bail!("Guard copy feed source does not match the seed Worker"),
-                    };
-                    let events = join.update(owner_id, config.rank, copies);
+                    let events = join.update(owner_id, config.rank, cut.sources)?;
                     if publisher.is_none() && !events.is_empty() {
                         let owner = StandaloneCacheOwner::start(
                             endpoint.clone(),
@@ -139,7 +91,7 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
                                 cache_owner_id: owner_id,
                                 global_dp_rank: config.rank,
                                 router_hint_source: RouterHintAdvertisement::new(Some(RouterHintSourceMetadata {
-                                    source_control_endpoint: cut.guard_endpoint,
+                                    source_control_endpoint: cut.guard_endpoint.clone(),
                                     source_incarnation: Some(cut.guard_incarnation.clone()),
                                     worker_type: WorkerType::Aggregated.to_string(),
                                     topology_domains: Default::default(),
@@ -147,9 +99,9 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
                             },
                             config.block_size,
                         ).await?;
-                        publisher = Some((owner, cut.guard_incarnation));
+                        publisher = Some((owner, cut.guard_endpoint, cut.guard_incarnation));
                     }
-                    if let Some((owner, _)) = &publisher {
+                    if let Some((owner, _, _)) = &publisher {
                         for event in events {
                             owner.publish(event).await?;
                         }
@@ -159,7 +111,7 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
         }
         Ok(())
     }.await;
-    if let Some((owner, _)) = publisher {
+    if let Some((owner, _, _)) = publisher {
         owner.shutdown().await?;
     }
     result
