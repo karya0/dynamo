@@ -1010,18 +1010,14 @@ impl KvStateAgent {
         let persistent_source = Arc::new(Mutex::new(Some(persistent_source)));
         let attachment_source = Arc::new(Mutex::new(None));
         let (withdrawal_tx, withdrawal_rx) = mpsc::unbounded_channel();
-        let withdrawal_supervisor =
-            component
-                .drt()
-                .runtime()
-                .secondary()
-                .spawn(run_attachment_withdrawal_supervisor(
-                    component.clone(),
-                    publisher_id,
-                    attachment_source.clone(),
-                    withdrawal_rx,
-                    cancel.child_token(),
-                ));
+        let runtime = component.drt().runtime().secondary();
+        let withdrawal_supervisor = runtime.spawn(run_attachment_withdrawal_supervisor(
+            component.clone(),
+            publisher_id,
+            attachment_source.clone(),
+            withdrawal_rx,
+            cancel.child_token(),
+        ));
 
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let (ingress_tx, ingress_rx) = mpsc::unbounded_channel();
@@ -1046,28 +1042,20 @@ impl KvStateAgent {
             cache_owner_domain_failed: false,
             source_failed: false,
         };
-        let drt = component.drt();
-        let runtime = drt.runtime().secondary();
-        let withdraw_owner = standalone_owner.then(|| {
-            (
-                drt.discovery(),
-                runtime.clone(),
-                persistent_source.clone(),
-                drt.primary_token(),
-            )
-        });
+        let withdraw_owner =
+            standalone_owner.then(|| (component.clone(), persistent_source.clone()));
         let coordinator = runtime.spawn(async move {
             if coordinator.run(coordinator_cancel).await
-                && let Some((discovery, runtime, source, token)) = withdraw_owner
+                && let Some((component, source)) = withdraw_owner
             {
-                // Discovery withdrawal fences a source routers have already projected.
-                // Retire it even if the caller dropped the publication future.
+                // Retire the projected source even if the caller dropped its reply.
+                let drt = component.drt();
                 withdraw_on_shutdown(
-                    discovery,
-                    &runtime,
+                    drt.discovery(),
+                    &drt.runtime().secondary(),
                     &source,
                     "standalone cache owner advertisement",
-                    token,
+                    drt.primary_token(),
                 )
                 .await;
             }

@@ -115,7 +115,7 @@ pub(crate) fn start(
                 else {
                     return Ok(());
                 };
-                if owner.is_none() {
+                let Some((_, incarnation, publisher)) = &owner else {
                     if !observe_startup_cut(&mut candidate, &cut) {
                         return Ok(());
                     }
@@ -152,8 +152,7 @@ pub(crate) fn start(
                     // A slow advertisement may outlive the cut. Let the next
                     // poll check the file's freshness again before admission.
                     return Ok(());
-                }
-                let (_, incarnation, publisher) = owner.as_ref().expect("bound Guard");
+                };
                 ensure!(
                     cut.guard_incarnation == *incarnation,
                     "Guard incarnation changed; restart the configured router to rebind"
@@ -162,22 +161,20 @@ pub(crate) fn start(
                     cut.guard_incarnation.clone_from(publisher);
                     let sequence = cut.sequence;
                     ingress
-                        .apply_fresh_guard_residency_snapshot(owner_id, cut, fresh_until)
+                        .apply_guard_residency_snapshot(owner_id, cut, Some(fresh_until))
                         .await?;
                     applied_sequence = sequence;
                 }
                 Ok(())
             }
             .await;
-            if let Err(error) = result {
-                let message = error.to_string();
-                if last_error.as_ref() != Some(&message) {
-                    tracing::warn!(%owner_id, %error, "Rejected Guard residency cut");
-                    last_error = Some(message);
-                }
-            } else {
-                last_error = None;
+            let message = result.err().map(|error| error.to_string());
+            if message != last_error
+                && let Some(error) = &message
+            {
+                tracing::warn!(%owner_id, %error, "Rejected Guard residency cut");
             }
+            last_error = message;
         }
         if let Some((source, _, _)) = owner
             && let Err(error) = source.shutdown().await

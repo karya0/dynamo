@@ -1335,7 +1335,7 @@ impl KvRouter {
         self.ingress
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Guard snapshots require local KV ingress"))?
-            .apply_guard_residency_snapshot(owner, snapshot)
+            .apply_guard_residency_snapshot(owner, snapshot, None)
             .await
     }
 

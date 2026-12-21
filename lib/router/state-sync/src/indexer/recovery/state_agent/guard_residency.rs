@@ -14,7 +14,9 @@ use tokio::{
     time::Instant,
 };
 
-use super::{Indexer, OwnerRuntime, SharedFence, clear_cache_owner};
+use super::{
+    Indexer, OwnerRuntime, ProjectionFence, PublishedOwner, SharedFence, clear_cache_owner,
+};
 
 // The controller schedules expiry at this age. A pending index operation can
 // delay processing expiry, so fetch hints continue to be advisory.
@@ -50,13 +52,17 @@ struct Prefix {
     hashes: Vec<ExternalSequenceBlockHash>,
 }
 
-pub(in crate::indexer) struct GuardResidencyCommand {
+struct GuardCut {
     owner: CacheOwnerId,
     publisher: u64,
     sequence: u64,
     prefixes: Vec<Prefix>,
     deadline: Instant,
     fresh_until: Option<Instant>,
+}
+
+pub(in crate::indexer) struct GuardResidencyCommand {
+    cut: GuardCut,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -122,12 +128,14 @@ impl GuardResidencyIngress {
         let (reply, response) = oneshot::channel();
         self.commands
             .send(GuardResidencyCommand {
-                owner,
-                publisher,
-                sequence: snapshot.sequence,
-                prefixes,
-                deadline,
-                fresh_until,
+                cut: GuardCut {
+                    owner,
+                    publisher,
+                    sequence: snapshot.sequence,
+                    prefixes,
+                    deadline,
+                    fresh_until,
+                },
                 reply,
             })
             .await
@@ -144,6 +152,47 @@ struct AdmittedSnapshot {
     // prefix transitions. Keeping this receipt set allows evictions after the
     // origin disappears without making still-held hashes depend on it again.
     admitted: HashMap<ExternalSequenceBlockHash, Origin>,
+}
+
+impl AdmittedSnapshot {
+    fn new(publisher: u64) -> Self {
+        Self {
+            publisher,
+            sequence: 0,
+            deadline: None,
+            admitted: HashMap::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+        self.admitted.clear();
+    }
+}
+
+impl ProjectionFence {
+    fn hide_guard(&mut self, indexer: &Indexer, owner: CacheOwnerId) -> Option<PublishedOwner> {
+        let published = self.published.remove(&owner);
+        if published.is_some() {
+            self.publish(indexer);
+        }
+        published
+    }
+
+    fn restore_guard(
+        &mut self,
+        indexer: &Indexer,
+        owner: CacheOwnerId,
+        target: &OwnerRuntime,
+        published: Option<PublishedOwner>,
+    ) {
+        if self.revision(&owner) == target.revision
+            && let Some(published) = published
+        {
+            self.published.insert(owner, published);
+            self.publish(indexer);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -210,17 +259,14 @@ impl GuardResidencies {
         let Some(state) = self.0.get_mut(&owner) else {
             return Ok(());
         };
-        if runtime.get(&owner).and_then(|state| state.publisher_id) != Some(state.publisher) {
-            state.deadline = None;
-            state.admitted.clear();
-        } else if state.deadline.is_some() {
-            if let Err(error) = clear_cache_owner(indexer, owner, 0).await {
-                state.deadline = Some(Instant::now() + Duration::from_secs(1));
-                return Err(error);
-            }
-            state.deadline = None;
-            state.admitted.clear();
+        if state.deadline.is_some()
+            && runtime.get(&owner).and_then(|state| state.publisher_id) == Some(state.publisher)
+            && let Err(error) = clear_cache_owner(indexer, owner, 0).await
+        {
+            state.deadline = Some(Instant::now() + Duration::from_secs(1));
+            return Err(error);
         }
+        state.clear();
         Ok(())
     }
 
@@ -238,22 +284,12 @@ impl GuardResidencies {
         }) else {
             return self.withdraw(owner, indexer, runtime).await;
         };
-        let published = {
-            let mut fence = fence.lock().await;
-            let published = fence.published.remove(&owner);
-            if published.is_some() {
-                fence.publish(indexer);
-            }
-            published
-        };
+        let published = fence.lock().await.hide_guard(indexer, owner);
         self.withdraw(owner, indexer, runtime).await?;
-        let mut fence = fence.lock().await;
-        if fence.revision(&owner) == target.revision
-            && let Some(published) = published
-        {
-            fence.published.insert(owner, published);
-            fence.publish(indexer);
-        }
+        fence
+            .lock()
+            .await
+            .restore_guard(indexer, owner, target, published);
         Ok(())
     }
 
@@ -265,46 +301,28 @@ impl GuardResidencies {
         fence: &SharedFence,
         withdrawn: &mpsc::UnboundedSender<(CacheOwnerId, u64)>,
     ) {
-        let GuardResidencyCommand {
-            owner,
-            publisher,
-            sequence,
-            prefixes,
-            deadline,
-            fresh_until,
-            reply,
-        } = command;
         let result = self
-            .apply_snapshot(
-                owner,
-                publisher,
-                sequence,
-                prefixes,
-                deadline,
-                fresh_until,
-                indexer,
-                runtime,
-                fence,
-                withdrawn,
-            )
+            .apply_snapshot(command.cut, indexer, runtime, fence, withdrawn)
             .await;
-        let _ = reply.send(result);
+        let _ = command.reply.send(result);
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn apply_snapshot(
         &mut self,
-        owner: CacheOwnerId,
-        publisher: u64,
-        sequence: u64,
-        mut prefixes: Vec<Prefix>,
-        deadline: Instant,
-        fresh_until: Option<Instant>,
+        cut: GuardCut,
         indexer: &Indexer,
         runtime: &HashMap<CacheOwnerId, OwnerRuntime>,
         fence: &SharedFence,
         withdrawn: &mpsc::UnboundedSender<(CacheOwnerId, u64)>,
     ) -> Result<()> {
+        let GuardCut {
+            owner,
+            publisher,
+            sequence,
+            mut prefixes,
+            deadline,
+            fresh_until,
+        } = cut;
         let target = runtime
             .get(&owner)
             .filter(|target| {
@@ -337,19 +355,12 @@ impl GuardResidencies {
             "Guard publisher was withdrawn during admission"
         );
 
-        let state = self.0.entry(owner).or_insert_with(|| AdmittedSnapshot {
-            publisher,
-            sequence: 0,
-            deadline: None,
-            admitted: HashMap::new(),
-        });
+        let state = self
+            .0
+            .entry(owner)
+            .or_insert_with(|| AdmittedSnapshot::new(publisher));
         if state.publisher != publisher {
-            *state = AdmittedSnapshot {
-                publisher,
-                sequence: 0,
-                deadline: None,
-                admitted: HashMap::new(),
-            };
+            *state = AdmittedSnapshot::new(publisher);
         }
         if sequence <= state.sequence {
             // A duplicate must not extend the lease; a late frame cannot
@@ -418,21 +429,17 @@ impl GuardResidencies {
 
         // Keep the independent discovery fence free to withdraw any owner
         // while the lane work runs. Hide only the Guard during its update.
-        let published = projection.published.remove(&owner);
-        if published.is_some() {
-            projection.publish(indexer);
-        }
+        let published = projection.hide_guard(indexer, owner);
         drop(projection);
 
-        let retire = |error, ingest: &mut super::OwnerIngest| {
+        let retire = |ingest: &mut super::OwnerIngest| {
             ingest.recovery_required = true;
             let _ = withdrawn.send((owner, publisher));
-            error
         };
         indexer
             .remove_cache_owner_residency(owner, &removed)
             .await
-            .map_err(|error| retire(error, &mut target_ingest))?;
+            .inspect_err(|_| retire(&mut target_ingest))?;
         state
             .admitted
             .retain(|hash, origin| confirmed.get(hash) == Some(&Some(*origin)));
@@ -484,7 +491,7 @@ impl GuardResidencies {
                         indexer
                             .remove_cache_owner_residency(owner, &rollback)
                             .await
-                            .map_err(|error| retire(error, &mut target_ingest))?;
+                            .inspect_err(|_| retire(&mut target_ingest))?;
                     }
                 }
                 // A cold router, partial physical prefix or prior eviction can
@@ -503,20 +510,11 @@ impl GuardResidencies {
             drop(projection);
             clear_cache_owner(indexer, owner, 0)
                 .await
-                .inspect_err(|_| {
-                    target_ingest.recovery_required = true;
-                    let _ = withdrawn.send((owner, publisher));
-                })?;
-            state.deadline = None;
-            state.admitted.clear();
+                .inspect_err(|_| retire(&mut target_ingest))?;
+            state.clear();
             projection = fence.lock().await;
         }
-        if projection.revision(&owner) == target.revision
-            && let Some(published) = published
-        {
-            projection.published.insert(owner, published);
-            projection.publish(indexer);
-        }
+        projection.restore_guard(indexer, owner, target, published);
         Ok(())
     }
 }

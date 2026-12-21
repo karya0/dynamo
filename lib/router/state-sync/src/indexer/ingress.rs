@@ -150,28 +150,9 @@ impl RuntimeIngress {
             .map(|ingress| ingress.endpoint().clone())
     }
 
-    /// Applies an inventory cut from a Guard bound to this router partition.
-    /// The caller must authenticate the snapshot source before submitting it.
+    /// Applies an authenticated inventory cut from a Guard bound to this partition.
+    /// For a file-backed cut, pass the original freshness deadline.
     pub async fn apply_guard_residency_snapshot(
-        &self,
-        owner: CacheOwnerId,
-        snapshot: GuardResidencySnapshot,
-    ) -> Result<()> {
-        self.submit_guard_snapshot(owner, snapshot, None).await
-    }
-
-    /// Apply a trusted file cut only while its original freshness window lasts.
-    pub async fn apply_fresh_guard_residency_snapshot(
-        &self,
-        owner: CacheOwnerId,
-        snapshot: GuardResidencySnapshot,
-        fresh_until: Instant,
-    ) -> Result<()> {
-        self.submit_guard_snapshot(owner, snapshot, Some(fresh_until))
-            .await
-    }
-
-    async fn submit_guard_snapshot(
         &self,
         owner: CacheOwnerId,
         snapshot: GuardResidencySnapshot,
