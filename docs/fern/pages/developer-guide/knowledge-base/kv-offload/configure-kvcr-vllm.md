@@ -166,6 +166,15 @@ Stop the worker from [Start a Worker](#start-a-worker) first: the Guard worker b
    | `DYN_SYSTEM_PORT` | `8081` | `8082` |
    | `cache_owner_ids` last segment | `...0000` | `...0001` |
 
+The producer rejects a feed that is at least three seconds old when it reads the file. Expiry
+detection can wait for Guard owner startup or the current publication batch to finish, then for the
+next 250 ms poll. Stale hints can cause misses after a Guard restart, with no fixed upper bound on
+how long those hints remain visible.
+
+Before enabling fetch hints, upgrade the Guard and all KVCR workers to a build that validates the
+compatibility digest and pool layout before writing fetched bytes. KVCR checks the serving peer's
+incarnation during transfer setup and retries once when it receives the current incarnation.
+
 ## Configuration Reference
 
 Fields of the KVCR entry in `secondary_tiers`:
@@ -177,7 +186,7 @@ Fields of the KVCR entry in `secondary_tiers`:
 | `control_advertise_host` | On more than one host | Hostname | Address peers use to reach this worker. Loopback works only on one host. |
 | `control_host` | No | `0.0.0.0` | Bind address for the control port. |
 | `secondary_g2_slots` | No | `0` | KVCR pool size, in KV blocks. Ignored when Guard is configured. |
-| `kvcr_service_socket_path`, `compatibility_digest` | With Guard, together | - | Attach to a Guard service. The digest must match the service's and change when the model, dtype, or block layout changes. |
+| `kvcr_service_socket_path`, `compatibility_digest` | With Guard, together | - | Attach to a Guard service. The digest must match the service's and encode the model, KV dtype, block layout, tokens per block, tensor parallel size and world size, and hash algorithm and seed. Peers with different parallelism must use different digests. |
 | `operation_timeout_ms` | No | `1000` | Deadline for one KVCR operation. |
 | `abandon_timeout_ms` | No | `5000` | At least twice `operation_timeout_ms`. |
 | `enable_telemetry` | No | `false` | Exposes `vllm:kvcr_*` metrics on the worker's `DYN_SYSTEM_PORT`. |

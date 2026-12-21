@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use crate::{
     KvStateAgentSlotConfig, StandaloneCacheOwner,
-    guard_join::{GuardJoin, cut_is_fresh, read_cut},
+    guard_join::{GuardJoin, read_cut},
 };
 
 /// Configuration for the Guard's local copy feed and standalone owner.
@@ -29,7 +29,19 @@ pub struct GuardProducerConfig {
     kv_state_endpoint: String,
     owner_id: String,
     block_size: u32,
+    /// Rank advertised for the standalone Guard owner.
     rank: u32,
+}
+
+async fn withdraw(
+    publisher: &mut Option<(StandaloneCacheOwner, String, String)>,
+    join: &mut GuardJoin,
+) -> Result<()> {
+    if let Some((owner, _, _)) = publisher.take() {
+        owner.shutdown().await?;
+    }
+    join.clear_published();
+    Ok(())
 }
 
 pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig) -> Result<()> {
@@ -64,19 +76,14 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
                     match next.context("Worker KV event stream ended")? {
                         Ok((_, events)) => {
                             for event in &events {
-                                join.observe(owner_id, config.rank, event);
+                                join.observe(owner_id, event);
                             }
                         }
                         Err(error) => tracing::warn!(%error, "Skipping unreadable Worker KV events"),
                     }
                 }
                 _ = poll.tick() => {
-                    let cut = async {
-                        let (cut, modified) = read_cut(&config.copy_feed).await?;
-                        let events = join.update(owner_id, config.rank, cut.sources)?;
-                        Ok::<_, anyhow::Error>((cut.guard_endpoint, cut.guard_incarnation, modified, events))
-                    }.await;
-                    let (guard_endpoint, guard_incarnation, modified, events) = match cut {
+                    let cut = match read_cut(&config.copy_feed).await {
                         Ok(cut) => {
                             feed_invalid = false;
                             cut
@@ -86,23 +93,18 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
                                 tracing::warn!(%error, "Withdrawing hints until the Guard copy feed is readable");
                                 feed_invalid = true;
                             }
-                            if let Some((owner, _, _)) = publisher.take() {
-                                owner.shutdown().await?;
-                            }
-                            join.clear_published();
+                            withdraw(&mut publisher, &mut join).await?;
                             continue;
                         }
                     };
                     if publisher.as_ref().is_some_and(|(_, endpoint, incarnation)| {
-                        *endpoint != guard_endpoint || *incarnation != guard_incarnation
+                        *endpoint != cut.guard_endpoint || *incarnation != cut.guard_incarnation
                     }) {
-                        if let Some((owner, _, _)) = publisher.take() {
-                            owner.shutdown().await?;
-                        }
                         // The next cut republishes only currently confirmed copies.
-                        join.clear_published();
+                        withdraw(&mut publisher, &mut join).await?;
                         continue;
                     }
+                    let events = join.update(owner_id, config.rank, &cut.complete_native_ids);
                     if publisher.is_none() && !events.is_empty() {
                         let owner = StandaloneCacheOwner::start(
                             endpoint.clone(),
@@ -111,40 +113,27 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
                                 cache_owner_id: owner_id,
                                 global_dp_rank: config.rank,
                                 router_hint_source: RouterHintAdvertisement::new(Some(RouterHintSourceMetadata {
-                                    source_control_endpoint: guard_endpoint.clone(),
-                                    source_incarnation: Some(guard_incarnation.clone()),
+                                    source_control_endpoint: cut.guard_endpoint.clone(),
                                     worker_type: WorkerType::Aggregated.to_string(),
                                     topology_domains: Default::default(),
                                 }), true),
                             },
                             config.block_size,
                         ).await?;
-                        publisher = Some((owner, guard_endpoint, guard_incarnation));
+                        publisher = Some((owner, cut.guard_endpoint, cut.guard_incarnation));
                     }
                     if let Some((owner, _, _)) = &publisher {
+                        // Expiry is noticed on the next 250 ms poll after this batch finishes.
+                        // With compatible, updated KVCR peers, stale hints can only cause misses.
                         for event in events {
-                            if !cut_is_fresh(modified) {
-                                break;
-                            }
                             owner.publish(event).await?;
                         }
-                    }
-                    if !cut_is_fresh(modified) {
-                        tracing::warn!("Withdrawing hints because the Guard copy feed expired");
-                        if let Some((owner, _, _)) = publisher.take() {
-                            owner.shutdown().await?;
-                        }
-                        join.clear_published();
                     }
                 }
             }
         }
         Ok(())
     }.await;
-    if let Some((owner, _, _)) = publisher {
-        let shutdown = owner.shutdown().await;
-        result?;
-        return shutdown;
-    }
-    result
+    let shutdown = withdraw(&mut publisher, &mut join).await;
+    result.and(shutdown)
 }

@@ -9,13 +9,14 @@ use dynamo_kv_events::{
     residency::StorageTier,
     zmq_wire::{RawKvEvent, ZmqEventNormalizer},
 };
+use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hints::{
     KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
     KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
 };
 use dynamo_kv_indexer::RouterHintSourceMetadata;
 use dynamo_kv_router::{config::KvRouterConfig, plugins::RouterPluginRegistry};
-use dynamo_kv_state_agent::{CopySource, GuardJoin, KvStateAgentSlotConfig, StandaloneCacheOwner};
+use dynamo_kv_state_agent::{GuardJoin, KvStateAgentSlotConfig, StandaloneCacheOwner};
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_router_host::{
     FindBestMatchOutcome, KvRouter, SelectionPolicySource, plugins::install_router_plugin_registry,
@@ -39,7 +40,6 @@ use tokio::sync::watch;
 
 const BLOCK_SIZE: u32 = 64;
 const WORKER_ID: u64 = 7;
-const INCARNATION: &str = "guard-test-incarnation";
 const GUARD_A: &str = "tcp://guard-a:9000";
 const NATIVE_IDS: [u64; 4] = [
     8498126366148878364,
@@ -64,7 +64,6 @@ fn owner_id(slot: u8) -> CacheOwnerId {
 async fn start_owner(
     serving: &Endpoint,
     cache_owner_id: CacheOwnerId,
-    incarnation: &str,
 ) -> Result<StandaloneCacheOwner> {
     StandaloneCacheOwner::start(
         serving.component().endpoint("guard"),
@@ -75,7 +74,6 @@ async fn start_owner(
             router_hint_source: RouterHintAdvertisement::new(
                 Some(RouterHintSourceMetadata {
                     source_control_endpoint: GUARD_A.into(),
-                    source_incarnation: Some(incarnation.into()),
                     worker_type: WorkerType::Aggregated.to_string(),
                     topology_domains: HashMap::new(),
                 }),
@@ -87,12 +85,7 @@ async fn start_owner(
     .await
 }
 
-async fn wait_for_fetch(
-    router: &KvRouter,
-    prompt: &[u32],
-    expected: &[u64],
-    incarnation: &str,
-) -> Result<()> {
+async fn wait_for_fetch(router: &KvRouter, prompt: &[u32], expected: &[u64]) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let decision = router
@@ -126,7 +119,6 @@ async fn wait_for_fetch(
                 let action = &hint.actions[0];
                 if action.action_type == "kv.fetch"
                     && action.payload["source_control_endpoint"] == GUARD_A
-                    && action.payload["source_incarnation"] == incarnation
                     && action.payload["block_hashes"] == serde_json::json!(expected)
                 {
                     return Ok(());
@@ -136,7 +128,7 @@ async fn wait_for_fetch(
         }
     })
     .await
-    .with_context(|| format!("expected Guard blocks {expected:?} from {incarnation}"))?
+    .with_context(|| format!("expected Guard blocks {expected:?}"))?
 }
 
 async fn start_router(
@@ -199,42 +191,36 @@ async fn standalone_guard_recovers_and_hints_only_its_current_inventory() -> Res
     let (_workers_tx, workers) = watch::channel(HashMap::from([(WORKER_ID, worker)]));
     let guard_id = owner_id(4);
     let prompt: Vec<u32> = (1000..1257).collect();
-    let guard = start_owner(&endpoint, guard_id, INCARNATION).await?;
+    let guard = start_owner(&endpoint, guard_id).await?;
     let router = start_router(&endpoint, workers.clone(), config.clone()).await?;
-    let source_id = owner_id(5);
-    let feed = |ids: &[u64]| -> Result<Vec<CopySource>> {
-        Ok(serde_json::from_value(serde_json::json!([{
-            "source_id": source_id.to_string(), "rank": 0, "complete_native_ids": ids,
-        }]))?)
-    };
     let mut join = GuardJoin::default();
-    for event in normalized_source_events(source_id, &prompt)? {
-        join.observe(guard_id, 0, &event);
+    for event in normalized_source_events(owner_id(5), &prompt)? {
+        join.observe(guard_id, &event);
     }
-    let guard_stores = join.update(guard_id, 0, feed(&NATIVE_IDS)?)?;
+    let confirmed = NATIVE_IDS.map(ExternalSequenceBlockHash);
+    let guard_stores = join.update(guard_id, 0, &confirmed);
     for event in guard_stores.iter().cloned() {
         guard.publish(event).await?;
     }
-    wait_for_fetch(&router, &prompt, &NATIVE_IDS, INCARNATION).await?;
+    wait_for_fetch(&router, &prompt, &NATIVE_IDS).await?;
 
     let recovered = start_router(&endpoint, workers, config).await?;
-    wait_for_fetch(&recovered, &prompt, &NATIVE_IDS, INCARNATION).await?;
+    wait_for_fetch(&recovered, &prompt, &NATIVE_IDS).await?;
 
     // KVCR removes an ID from the feed when any required group is lost.
-    let remaining = [NATIVE_IDS[0], NATIVE_IDS[2], NATIVE_IDS[3]];
-    for event in join.update(guard_id, 0, feed(&remaining)?)? {
+    let remaining = [confirmed[0], confirmed[2], confirmed[3]];
+    for event in join.update(guard_id, 0, &remaining) {
         guard.publish(event).await?;
     }
-    wait_for_fetch(&recovered, &prompt, &NATIVE_IDS[..1], INCARNATION).await?;
+    wait_for_fetch(&recovered, &prompt, &NATIVE_IDS[..1]).await?;
     guard.shutdown().await?;
-    wait_for_fetch(&recovered, &prompt, &[], INCARNATION).await?;
+    wait_for_fetch(&recovered, &prompt, &[]).await?;
 
-    let next_incarnation = "restarted-guard";
-    let restarted = start_owner(&endpoint, guard_id, next_incarnation).await?;
+    let restarted = start_owner(&endpoint, guard_id).await?;
     for event in guard_stores {
         restarted.publish(event).await?;
     }
-    wait_for_fetch(&recovered, &prompt, &NATIVE_IDS, next_incarnation).await?;
+    wait_for_fetch(&recovered, &prompt, &NATIVE_IDS).await?;
     restarted.shutdown().await?;
     Ok(())
 }

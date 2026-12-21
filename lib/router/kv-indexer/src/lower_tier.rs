@@ -2502,7 +2502,6 @@ mod tests {
                 owner,
                 RouterHintSourceMetadata {
                     source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
-                    source_incarnation: None,
                     worker_type: "prefill".to_string(),
                     topology_domains: Default::default(),
                 },
@@ -2569,7 +2568,6 @@ mod tests {
             .unwrap();
         let metadata = RouterHintSourceMetadata {
             source_control_endpoint: "tcp://owner:23280".to_string(),
-            source_incarnation: None,
             worker_type: "prefill".to_string(),
             topology_domains: Default::default(),
         };
@@ -2625,7 +2623,6 @@ mod tests {
                 owner,
                 RouterHintSourceMetadata {
                     source_control_endpoint: "tcp://owner:23280".to_string(),
-                    source_incarnation: None,
                     worker_type: "prefill".to_string(),
                     topology_domains: Default::default(),
                 },

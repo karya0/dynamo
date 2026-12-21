@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dynamo_kv_hints::KvSourceLocationsPayload;
+use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_scheduler::KvCopySource;
 
 use super::{
@@ -31,29 +31,18 @@ pub const KV_FETCH_ACTION_TYPE: &str = "kv.fetch";
 /// The `kv.fetch` payload version this policy sends.
 pub const KV_FETCH_ACTION_VERSION: &str = "1.0";
 
-/// The `kv.fetch@1.0` action that carries `payload`. The router numbers it when it composes the
-/// hint.
+/// The router numbers this action when it composes the hint.
 fn fetch_action(
-    payload: KvSourceLocationsPayload,
-    source_incarnation: Option<&str>,
+    source_control_endpoint: &str,
+    block_hashes: &[ExternalSequenceBlockHash],
 ) -> KvHintAction {
-    let KvSourceLocationsPayload {
-        source_control_endpoint,
-        block_hashes,
-    } = payload;
-    let mut fields = BTreeMap::from([
+    let fields = BTreeMap::from([
         (
             "source_control_endpoint".to_string(),
             serde_json::json!(source_control_endpoint),
         ),
         ("block_hashes".to_string(), serde_json::json!(block_hashes)),
     ]);
-    if let Some(incarnation) = source_incarnation {
-        fields.insert(
-            "source_incarnation".to_string(),
-            serde_json::json!(incarnation),
-        );
-    }
     KvHintAction::unnumbered(KV_FETCH_ACTION_TYPE, KV_FETCH_ACTION_VERSION, fields)
 }
 
@@ -114,13 +103,7 @@ fn kvcr_fetch(
     // kv.fetch@1.0 wants every hash from block 0 through the source's prefix; the target
     // fetches what it lacks.
     let block_hashes = &locations.chain()[..locations.source_prefix_blocks()];
-    Ok(fetch_action(
-        KvSourceLocationsPayload {
-            source_control_endpoint: locations.source_address().to_string(),
-            block_hashes: block_hashes.to_vec(),
-        },
-        locations.source_incarnation(),
-    ))
+    Ok(fetch_action(locations.source_address(), block_hashes))
 }
 
 /// Register `kv_fetch` on by default under the `kvcr` worker-selection policy, so a `kvcr` role
@@ -150,18 +133,14 @@ pub(crate) fn register(registry: &mut RouterPluginRegistry) -> Result<(), HintPo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_kv_hashing::ExternalSequenceBlockHash;
     use dynamo_kv_hints::KvHint;
 
     /// The wire shape engines and KVCR read: field names and values are N-2 compatible.
     #[test]
     fn serializes_versioned_fetch_action() {
         let mut action = fetch_action(
-            KvSourceLocationsPayload {
-                source_control_endpoint: "tcp://127.0.0.1:23280".to_string(),
-                block_hashes: vec![ExternalSequenceBlockHash(11), ExternalSequenceBlockHash(22)],
-            },
-            None,
+            "tcp://127.0.0.1:23280",
+            &[ExternalSequenceBlockHash(11), ExternalSequenceBlockHash(22)],
         );
         action.action_id = "a1".to_string();
         let hint = KvHint::new("msg-123", vec![action]);

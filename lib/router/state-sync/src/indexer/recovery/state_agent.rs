@@ -2868,7 +2868,6 @@ mod tests {
                 attached_worker: Some(worker),
                 router_hint_source: Some(RouterHintSourceMetadata {
                     source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
-                    source_incarnation: None,
                     worker_type: "prefill".to_string(),
                     topology_domains: Default::default(),
                 }),

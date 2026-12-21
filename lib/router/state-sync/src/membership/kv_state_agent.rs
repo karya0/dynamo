@@ -426,7 +426,6 @@ mod tests {
 
         let endpoint = RouterHintSourceMetadata {
             source_control_endpoint: "tcp://owner:5600".into(),
-            source_incarnation: None,
             worker_type: "decode".into(),
             topology_domains: Default::default(),
         };

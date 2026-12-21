@@ -93,7 +93,6 @@ pub(in crate::replay) fn replay_cache_owner(worker: WorkerWithDpRank) -> CacheOw
 pub(super) fn replay_cache_owner_hint_source() -> RouterHintSourceMetadata {
     RouterHintSourceMetadata {
         source_control_endpoint: ROUTER_HINT_ENDPOINT.to_string(),
-        source_incarnation: None,
         worker_type: ROUTER_HINT_WORKER_TYPE.to_string(),
         topology_domains: HashMap::new(),
     }
