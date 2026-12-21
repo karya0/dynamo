@@ -283,11 +283,7 @@ struct Coordinator<P> {
 }
 
 impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
-    async fn run(
-        mut self,
-        cancel: CancellationToken,
-        withdraw_owner: Option<(Component, Arc<Mutex<Option<DiscoveryInstance>>>)>,
-    ) {
+    async fn run(mut self, cancel: CancellationToken) {
         loop {
             tokio::select! {
                 biased;
@@ -305,20 +301,6 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                     }
                 }
             }
-        }
-        if self.cache_owner_domain_failed
-            && let Some((component, source)) = withdraw_owner
-        {
-            // Retire even if the publication caller dropped its response.
-            let drt = component.drt();
-            withdraw_on_shutdown(
-                drt.discovery(),
-                &drt.runtime().secondary(),
-                &source,
-                "standalone cache owner advertisement",
-                drt.primary_token(),
-            )
-            .await;
         }
     }
 
@@ -1012,32 +994,26 @@ impl KvStateAgent {
                 return Err(error).context("failed to advertise persistent state source");
             }
         };
-        tracing::debug!(
-            cache_owner = %identity.cache_owner_id,
-            publisher_id,
-            kv_state_endpoint = %config.kv_state_endpoint,
-            "KV state source advertised"
-        );
-
         let persistent_source = Arc::new(Mutex::new(Some(persistent_source)));
         let attachment_source = Arc::new(Mutex::new(None));
         let (withdrawal_tx, withdrawal_rx) = mpsc::unbounded_channel();
-        let runtime = component.drt().runtime().secondary();
-        let withdrawal_supervisor = runtime.spawn(run_attachment_withdrawal_supervisor(
-            component.clone(),
-            publisher_id,
-            attachment_source.clone(),
-            withdrawal_rx,
-            cancel.child_token(),
-        ));
+        let withdrawal_supervisor =
+            component
+                .drt()
+                .runtime()
+                .secondary()
+                .spawn(run_attachment_withdrawal_supervisor(
+                    component.clone(),
+                    publisher_id,
+                    attachment_source.clone(),
+                    withdrawal_rx,
+                    cancel.child_token(),
+                ));
 
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let (ingress_tx, ingress_rx) = mpsc::unbounded_channel();
         let coordinator_cancel = cancel.child_token();
-        let withdraw_owner = (config.ingress_protocol
-            == KvStateIngressProtocol::StandaloneResidencyV1)
-            .then(|| (component.clone(), persistent_source.clone()));
-        let coordinator = runtime.spawn(
+        let coordinator = component.drt().runtime().secondary().spawn(
             Coordinator {
                 publisher: EventPlanePublisher(event_publisher),
                 local_indexer,
@@ -1058,7 +1034,7 @@ impl KvStateAgent {
                 cache_owner_domain_failed: false,
                 source_failed: false,
             }
-            .run(coordinator_cancel, withdraw_owner),
+            .run(coordinator_cancel),
         );
 
         let agent = Self {
@@ -1395,14 +1371,10 @@ impl StandaloneCacheOwner {
         .map(Self)
     }
 
-    pub fn status(&self) -> Arc<KvStateAgentStatus> {
-        self.0.status()
-    }
-
     /// Admit one normalized stored or removed event to local recovery and publish it.
     ///
     /// The source assigns the event ID. Admission and publication failures
-    /// retire the source and withdraw its discovery record.
+    /// retire the source. Call shutdown to withdraw its discovery record.
     /// Cancellation after enqueue leaves the event committed to the queue.
     pub async fn publish(&self, mut event: RouterEvent) -> Result<()> {
         if event.state_source != Some(self.0.identity.cache_owner_id)
@@ -1413,9 +1385,6 @@ impl StandaloneCacheOwner {
             )
         {
             anyhow::bail!("event does not match the standalone cache owner, rank, or tier");
-        }
-        if matches!(event.event.data, KvCacheEventData::Cleared) {
-            anyhow::bail!("standalone cache owner publishes only stored and removed events");
         }
         // CacheOwner events have no inference worker. The V2 frame requires a worker field.
         event.worker_id = 0;
@@ -2887,7 +2856,7 @@ mod tests {
                 cache_owner_domain_failed: false,
                 source_failed: false,
             }
-            .run(cancel.child_token(), None),
+            .run(cancel.child_token()),
         );
 
         let first = send_attach(

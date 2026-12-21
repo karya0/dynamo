@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dynamo_kv_hints::KvSourceLocationsPayload;
-use dynamo_kv_indexer::KvTransferCandidateSource;
 use dynamo_scheduler::KvCopySource;
 
 use super::{
@@ -115,19 +114,6 @@ fn kvcr_fetch(
     // kv.fetch@1.0 wants every hash from block 0 through the source's prefix; the target
     // fetches what it lacks.
     let block_hashes = &locations.chain()[..locations.source_prefix_blocks()];
-    if let Some(incarnation) = locations.source_incarnation()
-        && let KvTransferCandidateSource::CacheOwner(owner) = copy.source()
-    {
-        tracing::debug!(
-            request_id = context.request_id(),
-            source_control_endpoint = locations.source_address(),
-            source_incarnation = incarnation,
-            target_worker = copy.target().worker_id,
-            cache_owner_key = %format_args!("{:032x}", u128::from_be_bytes(owner.digest())),
-            block_hashes = %serde_json::json!(block_hashes),
-            "Guard cache owner selected for kv.fetch"
-        );
-    }
     Ok(fetch_action(
         KvSourceLocationsPayload {
             source_control_endpoint: locations.source_address().to_string(),

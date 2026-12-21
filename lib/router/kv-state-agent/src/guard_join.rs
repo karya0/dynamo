@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::{Result, ensure};
 use dynamo_kv_events::{
@@ -17,6 +21,7 @@ use serde::Deserialize;
 use tokio::{fs::File, io::AsyncReadExt};
 
 const MAX_CUT_AGE: Duration = Duration::from_secs(3);
+const MAX_METADATA: usize = 65_536;
 
 #[derive(Deserialize)]
 pub(crate) struct CopyCut {
@@ -26,33 +31,35 @@ pub(crate) struct CopyCut {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct CopySource {
+/// A KVCR source's native IDs with every required group confirmed.
+pub struct CopySource {
     source_id: String,
-    source_incarnation: String,
     rank: u32,
-    copies: Vec<ConfirmedCopy>,
+    complete_native_ids: Vec<BlockHash>,
 }
 
 /// KVCR atomically replaces this file in the Guard pod's private volume.
-pub(crate) async fn read_cut(path: &Path) -> Result<CopyCut> {
+pub(crate) async fn read_cut(path: &Path) -> Result<(CopyCut, SystemTime)> {
     let mut file = File::open(path).await?;
     let metadata = file.metadata().await?;
+    let modified = metadata.modified()?;
     ensure!(
-        metadata.is_file() && metadata.modified()?.elapsed()? < MAX_CUT_AGE,
+        metadata.is_file() && cut_is_fresh(modified),
         "stale Guard copy feed"
     );
     let mut data = Vec::new();
     file.read_to_end(&mut data).await?;
-    Ok(serde_json::from_slice(&data)?)
+    let cut: CopyCut = serde_json::from_slice(&data)?;
+    ensure!(
+        !cut.guard_endpoint.is_empty() && !cut.guard_incarnation.is_empty(),
+        "missing Guard copy feed identity"
+    );
+    Ok((cut, modified))
 }
 
-#[derive(Deserialize)]
-struct ConfirmedCopy {
-    native_id: BlockHash,
-    key: String,
+pub(crate) fn cut_is_fresh(modified: SystemTime) -> bool {
+    modified.elapsed().is_ok_and(|age| age < MAX_CUT_AGE)
 }
-
-type Source = (CacheOwnerId, u64, u32);
 
 #[derive(Clone, PartialEq)]
 struct Descriptor {
@@ -61,44 +68,42 @@ struct Descriptor {
     alias: Option<BlockIdMapping>,
 }
 
-/// Confirmed copies are matched against their source publisher and rank.
+/// Match fully confirmed copies to source-owner Stored events.
 #[derive(Default)]
-pub(crate) struct GuardJoin {
-    metadata: HashMap<(Source, BlockHash), Option<Descriptor>>,
+pub struct GuardJoin {
+    metadata: HashMap<(CacheOwnerId, BlockHash), Descriptor>,
     published: HashMap<BlockHash, Descriptor>,
 }
 
 impl GuardJoin {
-    pub fn observe(
-        &mut self,
-        owner: CacheOwnerId,
-        publisher: u64,
-        event: &RouterEvent,
-    ) -> Result<()> {
+    pub fn observe(&mut self, owner: CacheOwnerId, rank: u32, event: &RouterEvent) {
+        if self.metadata.len() == MAX_METADATA {
+            return;
+        }
         let Some(source) = event.state_source.filter(|source| {
             *source != owner && source.pool().indexer_domain() == owner.pool().indexer_domain()
         }) else {
-            return Ok(());
+            return;
         };
-        let source = (source, publisher, event.event.dp_rank);
-        if event.storage_tier != StorageTier::HostPinned
+        if event.event.dp_rank != rank
+            || event.storage_tier != StorageTier::HostPinned
             || event.resolved_residency_domain() != Ok(ResidencyDomain::CacheOwner)
             || event.kv_cache_group.is_some()
         {
-            return Ok(());
+            return;
         }
         let KvCacheEventData::Stored(store) = &event.event.data else {
             // A Worker clear cannot invalidate a confirmed copy on the Guard.
-            return Ok(());
+            return;
         };
         let mut parent = store.parent_hash;
         for block in &store.blocks {
             let alias = if let Some(mapping) = &event.block_id_mapping {
-                let mut aliases = mapping
+                let Some(alias) = mapping
                     .stored
                     .iter()
-                    .filter(|row| row.routing == block.block_hash);
-                let Some(alias) = aliases.next().filter(|_| aliases.next().is_none()) else {
+                    .find(|row| row.routing == block.block_hash)
+                else {
                     parent = Some(block.block_hash);
                     continue;
                 };
@@ -113,19 +118,20 @@ impl GuardJoin {
             };
             self.metadata
                 .entry((source, alias.map_or(block.block_hash, |alias| alias.native)))
-                .and_modify(|prior| {
-                    if prior.as_ref() != Some(&descriptor) {
-                        *prior = None;
-                    }
-                })
-                .or_insert(Some(descriptor));
+                .or_insert(descriptor);
+            if self.metadata.len() == MAX_METADATA {
+                tracing::warn!(
+                    MAX_METADATA,
+                    "Guard metadata limit reached; ignoring new blocks"
+                );
+                break;
+            }
             parent = Some(block.block_hash);
         }
-        ensure!(
-            self.metadata.len() <= 65_536,
-            "Guard metadata limit exceeded"
-        );
-        Ok(())
+    }
+
+    pub(crate) fn clear_published(&mut self) {
+        self.published.clear();
     }
 
     pub fn update(
@@ -134,34 +140,16 @@ impl GuardJoin {
         rank: u32,
         sources: Vec<CopySource>,
     ) -> Result<Vec<RouterEvent>> {
-        let mut candidates = HashMap::new();
+        let mut next = HashMap::new();
         for source in sources.into_iter().filter(|source| source.rank == rank) {
-            let source_key = (
-                source.source_id.parse()?,
-                source.source_incarnation.parse()?,
-                rank,
-            );
-            for copy in source.copies {
-                // The router matches attention group zero. KVCR confirms individual keys.
-                if !copy.key.ends_with("00000000") {
-                    continue;
-                }
-                if let Some(Some(row)) = self.metadata.get(&(source_key, copy.native_id)) {
-                    candidates
-                        .entry(row.block.block_hash)
-                        .and_modify(|prior| {
-                            if *prior != Some(row) {
-                                *prior = None;
-                            }
-                        })
-                        .or_insert(Some(row));
+            let source_id = source.source_id.parse()?;
+            for native_id in source.complete_native_ids {
+                if let Some(row) = self.metadata.get(&(source_id, native_id)) {
+                    next.entry(row.block.block_hash)
+                        .or_insert_with(|| row.clone());
                 }
             }
         }
-        let next: HashMap<_, _> = candidates
-            .into_iter()
-            .filter_map(|(hash, row)| Some((hash, row?.clone())))
-            .collect();
         let make_event = |data| {
             RouterEvent::with_cache_owner(
                 0,
@@ -221,17 +209,10 @@ mod tests {
     fn joins_only_matching_source_and_withdraws_evicted_copy() -> Result<()> {
         let owner: CacheOwnerId = format!("{0:032x}:{0:032x}/{0:016x}/{0:032x}", 1).parse()?;
         let guard: CacheOwnerId = format!("{0:032x}:{0:032x}/{0:016x}/{1:032x}", 1, 2).parse()?;
-        let source = |id: CacheOwnerId, publisher: u64, ids: &[u64]| CopySource {
+        let source = |id: CacheOwnerId, rank, ids: &[u64]| CopySource {
             source_id: id.to_string(),
-            source_incarnation: publisher.to_string(),
-            rank: 0,
-            copies: ids
-                .iter()
-                .map(|&id| ConfirmedCopy {
-                    native_id: BlockHash(id),
-                    key: format!("{id:016x}00000000"),
-                })
-                .collect(),
+            rank,
+            complete_native_ids: ids.iter().copied().map(BlockHash).collect(),
         };
         let store = KvCacheEventData::Stored(KvCacheStoreData {
             parent_hash: None,
@@ -247,7 +228,7 @@ mod tests {
         let mut join = GuardJoin::default();
         join.observe(
             guard,
-            41,
+            0,
             &RouterEvent::with_cache_owner(
                 7,
                 KvCacheEvent {
@@ -258,21 +239,21 @@ mod tests {
                 StorageTier::HostPinned,
                 owner,
             ),
-        )?;
+        );
         assert!(
             join.update(
                 guard,
                 0,
-                vec![source(guard, 41, &[1]), source(owner, 42, &[2])]
+                vec![source(guard, 0, &[1]), source(owner, 1, &[2])]
             )?
             .is_empty()
         );
         assert_eq!(
-            join.update(guard, 0, vec![source(owner, 41, &[1, 2])])?
+            join.update(guard, 0, vec![source(owner, 0, &[1, 2])])?
                 .len(),
             2
         );
-        let removed = join.update(guard, 0, vec![source(owner, 41, &[1])])?;
+        let removed = join.update(guard, 0, vec![source(owner, 0, &[1])])?;
         assert_eq!(removed.len(), 1);
         assert!(matches!(
             removed[0].event.data,

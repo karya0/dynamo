@@ -5,7 +5,7 @@ use std::{collections::HashMap, io::Write, time::Duration};
 
 use anyhow::{Context, Result};
 use dynamo_kv_events::{
-    event::{BlockIdMappingUpdate, KvCacheEventData, KvCacheRemoveData, RouterEvent},
+    event::RouterEvent,
     residency::StorageTier,
     zmq_wire::{RawKvEvent, ZmqEventNormalizer},
 };
@@ -15,7 +15,7 @@ use dynamo_kv_hints::{
 };
 use dynamo_kv_indexer::RouterHintSourceMetadata;
 use dynamo_kv_router::{config::KvRouterConfig, plugins::RouterPluginRegistry};
-use dynamo_kv_state_agent::{KvStateAgentSlotConfig, StandaloneCacheOwner};
+use dynamo_kv_state_agent::{CopySource, GuardJoin, KvStateAgentSlotConfig, StandaloneCacheOwner};
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_router_host::{
     FindBestMatchOutcome, KvRouter, SelectionPolicySource, plugins::install_router_plugin_registry,
@@ -200,12 +200,18 @@ async fn standalone_guard_recovers_and_hints_only_its_current_inventory() -> Res
     let guard_id = owner_id(4);
     let prompt: Vec<u32> = (1000..1257).collect();
     let guard = start_owner(&endpoint, guard_id, INCARNATION).await?;
-    let original_publisher = guard.status().identity.publisher_id;
     let router = start_router(&endpoint, workers.clone(), config.clone()).await?;
-    let guard_stores = normalized_source_events(guard_id, &prompt)?;
-    let mut wrong_owner = guard_stores[0].clone();
-    wrong_owner.state_source = Some(owner_id(5));
-    assert!(guard.publish(wrong_owner).await.is_err());
+    let source_id = owner_id(5);
+    let feed = |ids: &[u64]| -> Result<Vec<CopySource>> {
+        Ok(serde_json::from_value(serde_json::json!([{
+            "source_id": source_id.to_string(), "rank": 0, "complete_native_ids": ids,
+        }]))?)
+    };
+    let mut join = GuardJoin::default();
+    for event in normalized_source_events(source_id, &prompt)? {
+        join.observe(guard_id, 0, &event);
+    }
+    let guard_stores = join.update(guard_id, 0, feed(&NATIVE_IDS)?)?;
     for event in guard_stores.iter().cloned() {
         guard.publish(event).await?;
     }
@@ -214,27 +220,17 @@ async fn standalone_guard_recovers_and_hints_only_its_current_inventory() -> Res
     let recovered = start_router(&endpoint, workers, config).await?;
     wait_for_fetch(&recovered, &prompt, &NATIVE_IDS, INCARNATION).await?;
 
-    let mut removed = guard_stores[1].clone();
-    let alias = removed
-        .block_id_mapping
-        .as_ref()
-        .context("expected native IDs")?
-        .stored[0];
-    removed.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
-        block_hashes: vec![alias.routing],
-    });
-    removed.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
-        stored: Vec::new(),
-        removed: vec![alias.native],
-    }));
-    guard.publish(removed).await?;
+    // KVCR removes an ID from the feed when any required group is lost.
+    let remaining = [NATIVE_IDS[0], NATIVE_IDS[2], NATIVE_IDS[3]];
+    for event in join.update(guard_id, 0, feed(&remaining)?)? {
+        guard.publish(event).await?;
+    }
     wait_for_fetch(&recovered, &prompt, &NATIVE_IDS[..1], INCARNATION).await?;
     guard.shutdown().await?;
     wait_for_fetch(&recovered, &prompt, &[], INCARNATION).await?;
 
     let next_incarnation = "restarted-guard";
     let restarted = start_owner(&endpoint, guard_id, next_incarnation).await?;
-    assert_ne!(restarted.status().identity.publisher_id, original_publisher);
     for event in guard_stores {
         restarted.publish(event).await?;
     }

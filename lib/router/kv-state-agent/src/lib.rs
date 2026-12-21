@@ -19,6 +19,7 @@ mod state_agent;
 mod state_agent_host;
 
 pub use attachment_owner::{KvStateAttachmentDescriptor, KvStateAttachmentOwner};
+pub use guard_join::{CopySource, GuardJoin};
 pub use guard_producer::{GuardProducerConfig, run_guard_producer};
 pub use state_agent::{
     KvStateAgent, KvStateAgentAttachmentConfig, KvStateAgentConfig, KvStateAgentSlotConfig,
