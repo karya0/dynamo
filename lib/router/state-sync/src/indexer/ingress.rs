@@ -20,8 +20,8 @@ use dynamo_scheduler::host::{IndexRegistry, KvEventIngress};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Indexer, KvEventSourceRequirement, KvEventSubscriptionHandle, ServedIndexerMode,
-    ensure_served_indexer_service, start_subscriber,
+    GuardResidencyIngress, Indexer, KvEventSourceRequirement, KvEventSubscriptionHandle,
+    ServedIndexerMode, ensure_served_indexer_service, start_subscriber,
 };
 use crate::membership::KvSourceMembershipWatch;
 
@@ -138,6 +138,11 @@ impl RuntimeIngress {
 
     pub fn indexer(&self) -> &Indexer {
         &self.indexer
+    }
+
+    /// The guarded V2 snapshot ingress for this routing partition.
+    pub fn guard_residency_ingress(&self) -> Option<GuardResidencyIngress> {
+        self.subscription.lock().as_ref()?.guard_ingress.clone()
     }
 
     #[cfg(any(test, feature = "testing"))]

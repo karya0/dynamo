@@ -25,6 +25,7 @@ dynamo-kv-hashing = { workspace = true }
 dynamo-kv-hints = { workspace = true }
 dynamo-kv-indexer = { workspace = true }
 dynamo-kv-router = { workspace = true, features = ["ingest-zmq"] }
+dynamo-kv-state-agent = { workspace = true }
 dynamo-lora = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }

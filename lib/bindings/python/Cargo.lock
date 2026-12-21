@@ -3259,6 +3259,7 @@ dependencies = [
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-kv-router",
+ "dynamo-kv-state-agent",
  "dynamo-lora",
  "dynamo-metrics",
  "dynamo-model-card",
