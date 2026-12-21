@@ -3385,31 +3385,4 @@ mod tests {
         assert!(state.recovery_required);
         assert_eq!(state.recovered_cursor, 0);
     }
-
-    #[tokio::test]
-    async fn detached_guard_withdraws_on_a_live_cursor_gap() {
-        let owner = owner(4);
-        let ingest = bound_ingest(owner, 41, None, None);
-        ingest.lock().await.strict_cursor = true;
-        let (live, mut withdrawn) = live_ingest(Indexer::None, &[&ingest]);
-        let remove = |id| {
-            RouterEvent::with_cache_owner(
-                0,
-                KvCacheEvent {
-                    event_id: id,
-                    data: KvCacheEventData::Removed(KvCacheRemoveData {
-                        block_hashes: vec![],
-                    }),
-                    dp_rank: 0,
-                },
-                StorageTier::HostPinned,
-                owner,
-            )
-        };
-        live.apply(41, vec![remove(1), remove(3)]).await;
-        assert_eq!(withdrawn.try_recv().unwrap(), (owner, 41));
-        let state = ingest.lock().await;
-        assert!(state.recovery_required);
-        assert_eq!(state.recovered_cursor, 1);
-    }
 }

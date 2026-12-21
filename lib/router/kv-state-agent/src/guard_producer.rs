@@ -58,8 +58,6 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
             && owner_id != source_id
             && owner_id.pool().indexer_domain() == source_id.pool().indexer_domain()
             && kv_state_endpoint.namespace == endpoint.id().namespace
-            && !kv_state_endpoint.component.is_empty()
-            && !kv_state_endpoint.name.is_empty()
             && !config.compatibility_digest.trim().is_empty()
             && !config.guard_control_endpoint.is_empty()
             && !config.source_control_endpoint.is_empty()
@@ -73,8 +71,7 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
             .await?
             .typed::<Vec<RouterEvent>>();
     let mut join = GuardJoin::default();
-    let mut publisher = None;
-    let mut guard_incarnation = None;
+    let mut publisher: Option<(StandaloneCacheOwner, String)> = None;
     let mut sequence = 0;
     let mut cursor = CursorState::default();
     let mut poll = tokio::time::interval(Duration::from_millis(250));
@@ -105,7 +102,7 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
                     }
                 }
                 _ = poll.tick() => {
-                    let cut = match read_cut(&config.copy_feed).await {
+                    let mut cut = match read_cut(&config.copy_feed).await {
                         Ok(cut) => cut,
                         Err(error) if publisher.is_none() => {
                             tracing::debug!(%error, "Waiting for fresh Guard copy feed");
@@ -118,32 +115,24 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
                             && cut.compatibility_digest == config.compatibility_digest
                             && !cut.guard_incarnation.is_empty()
                             && cut.sequence >= sequence && cut.sequence != 0
-                            && guard_incarnation.as_ref().is_none_or(|id| *id == cut.guard_incarnation),
+                            && publisher.as_ref().is_none_or(|(_, incarnation)| *incarnation == cut.guard_incarnation),
                         "Guard copy feed identity or sequence changed"
                     );
                     if cut.sequence == sequence {
                         continue;
                     }
                     sequence = cut.sequence;
-                    let mut sources = cut.sources.into_iter();
-                    let copies = if let Some(source) = sources.next() {
-                        ensure!(
-                            sources.next().is_none()
-                                && source.matches_worker(
-                                    source_id, config.source_publisher_id,
-                                    &config.source_control_endpoint,
-                                    &config.source_physical_incarnation, config.rank,
-                                ),
-                            "Guard copy feed source does not match the seed Worker"
-                        );
-                        source.copies
-                    } else {
-                        Vec::new()
+                    let copies = match cut.sources.as_mut_slice() {
+                        [] => Vec::new(),
+                        [source] if source.matches_worker(
+                            source_id, config.source_publisher_id, &config.source_control_endpoint,
+                            &config.source_physical_incarnation, config.rank,
+                        ) => std::mem::take(&mut source.copies),
+                        _ => anyhow::bail!("Guard copy feed source does not match the seed Worker"),
                     };
                     let events = join.update(owner_id, config.rank, copies);
                     if publisher.is_none() && !events.is_empty() {
-                        guard_incarnation = Some(cut.guard_incarnation.clone());
-                        publisher = Some(StandaloneCacheOwner::start(
+                        let owner = StandaloneCacheOwner::start(
                             endpoint.clone(),
                             kv_state_endpoint.clone(),
                             KvStateAgentSlotConfig {
@@ -151,15 +140,16 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
                                 global_dp_rank: config.rank,
                                 router_hint_source: RouterHintAdvertisement::new(Some(RouterHintSourceMetadata {
                                     source_control_endpoint: cut.guard_endpoint,
-                                    source_incarnation: Some(cut.guard_incarnation),
+                                    source_incarnation: Some(cut.guard_incarnation.clone()),
                                     worker_type: WorkerType::Aggregated.to_string(),
                                     topology_domains: Default::default(),
                                 }), true),
                             },
                             config.block_size,
-                        ).await?);
+                        ).await?;
+                        publisher = Some((owner, cut.guard_incarnation));
                     }
-                    if let Some(owner) = &publisher {
+                    if let Some((owner, _)) = &publisher {
                         for event in events {
                             owner.publish(event).await?;
                         }
@@ -169,7 +159,7 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
         }
         Ok(())
     }.await;
-    if let Some(owner) = publisher {
+    if let Some((owner, _)) = publisher {
         owner.shutdown().await?;
     }
     result

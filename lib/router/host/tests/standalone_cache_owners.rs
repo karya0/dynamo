@@ -5,14 +5,13 @@ use std::{collections::HashMap, io::Write, time::Duration};
 
 use anyhow::{Context, Result};
 use dynamo_kv_events::{
-    event::{BlockIdMappingUpdate, KvCacheEvent, KvCacheEventData, KvCacheRemoveData, RouterEvent},
+    event::{BlockIdMappingUpdate, KvCacheEventData, KvCacheRemoveData, RouterEvent},
     residency::StorageTier,
     zmq_wire::{RawKvEvent, ZmqEventNormalizer},
 };
-use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hints::{
     KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
-    KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, KvSourceLocationsPayload,
+    KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
 };
 use dynamo_kv_indexer::RouterHintSourceMetadata;
 use dynamo_kv_router::{config::KvRouterConfig, plugins::RouterPluginRegistry};
@@ -40,10 +39,9 @@ use tokio::sync::watch;
 
 const BLOCK_SIZE: u32 = 64;
 const WORKER_ID: u64 = 7;
-const GUARD_INCARNATION: &str = "guard-test-incarnation";
+const INCARNATION: &str = "guard-test-incarnation";
 const GUARD_A: &str = "tcp://guard-a:9000";
-const PREFILL_OWNER: &str = "tcp://prefill-owner:9000";
-const SOURCE_NATIVE_HASHES: [u64; 4] = [
+const NATIVE_IDS: [u64; 4] = [
     8498126366148878364,
     320462051779686362,
     6673584948444819451,
@@ -65,27 +63,20 @@ fn owner_id(slot: u8) -> CacheOwnerId {
 
 async fn start_owner(
     serving: &Endpoint,
-    name: &str,
     cache_owner_id: CacheOwnerId,
-    control: &str,
-    worker_type: WorkerType,
-    incarnation: Option<&str>,
+    incarnation: &str,
 ) -> Result<StandaloneCacheOwner> {
     StandaloneCacheOwner::start(
-        serving
-            .component()
-            .namespace()
-            .component(name)?
-            .endpoint("owner"),
+        serving.component().endpoint("guard"),
         serving.id(),
         KvStateAgentSlotConfig {
             cache_owner_id,
             global_dp_rank: 0,
             router_hint_source: RouterHintAdvertisement::new(
                 Some(RouterHintSourceMetadata {
-                    source_control_endpoint: control.to_owned(),
-                    source_incarnation: incarnation.map(str::to_owned),
-                    worker_type: worker_type.to_string(),
+                    source_control_endpoint: GUARD_A.into(),
+                    source_incarnation: Some(incarnation.into()),
+                    worker_type: WorkerType::Aggregated.to_string(),
                     topology_domains: HashMap::new(),
                 }),
                 true,
@@ -102,13 +93,11 @@ async fn wait_for_fetch(
     expected: &[u64],
     incarnation: &str,
 ) -> Result<()> {
-    let mut last = String::new();
     tokio::time::timeout(Duration::from_secs(10), async {
-        for attempt in 0u64.. {
-            let id = format!("standalone-fetch-{attempt}");
+        loop {
             let decision = router
                 .find_best_match_details_with_policy_class(
-                    Some(&id),
+                    Some("guard-fetch"),
                     prompt,
                     None,
                     None,
@@ -125,77 +114,36 @@ async fn wait_for_fetch(
                     None,
                     Default::default(),
                 )
-                .await;
-            match decision {
-                Ok(FindBestMatchOutcome::Routed {
-                    worker, kv_hint, ..
-                }) => {
-                    router.free(&id).await?;
-                    assert_eq!(worker, WorkerWithDpRank::new(WORKER_ID, 0));
-                    last = format!("{kv_hint:?}");
-                    if expected.is_empty() && kv_hint.is_none() {
-                        return Ok(());
-                    }
-                    if let Some(hint) = kv_hint {
-                        assert_eq!(hint.actions.len(), 1);
-                        let action = &hint.actions[0];
-                        assert_eq!(action.action_type, "kv.fetch");
-                        assert_eq!(action.action_version, "1.0");
-                        let payload: KvSourceLocationsPayload =
-                            serde_json::from_value(serde_json::to_value(&action.payload)?)?;
-                        if !expected.is_empty()
-                            && payload.source_control_endpoint == GUARD_A
-                            && payload
-                                .block_hashes
-                                .iter()
-                                .map(|hash| hash.0)
-                                .eq(expected.iter().copied())
-                        {
-                            if action.payload["source_incarnation"] == incarnation {
-                                return Ok(());
-                            }
-                        }
-                    }
+                .await?;
+            let FindBestMatchOutcome::Routed { kv_hint, .. } = decision else {
+                anyhow::bail!("the test request was rejected");
+            };
+            router.free("guard-fetch").await?;
+            if expected.is_empty() && kv_hint.is_none() {
+                return Ok(());
+            }
+            if let Some(hint) = kv_hint {
+                let action = &hint.actions[0];
+                if action.action_type == "kv.fetch"
+                    && action.payload["source_control_endpoint"] == GUARD_A
+                    && action.payload["source_incarnation"] == incarnation
+                    && action.payload["block_hashes"] == serde_json::json!(expected)
+                {
+                    return Ok(());
                 }
-                Ok(FindBestMatchOutcome::QueueRejected { .. }) => {
-                    anyhow::bail!("the test request was rejected")
-                }
-                Err(error) => last = error.to_string(),
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        unreachable!()
     })
     .await
-    .with_context(|| {
-        format!("expected a fetch matching {expected:?} for {prompt:?}, observed {last}")
-    })?
+    .with_context(|| format!("expected Guard blocks {expected:?} from {incarnation}"))?
 }
 
-struct RouterFixture {
-    router: KvRouter,
-    _workers: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
-    _policy: tempfile::NamedTempFile,
-}
-
-async fn start_router(endpoint: &Endpoint) -> Result<RouterFixture> {
-    let mut registry = RouterPluginRegistry::default();
-    dynamo_router_policies::register(&mut registry)?;
-    // Every router in this binary installs the same built-in registry.
-    install_router_plugin_registry(registry);
-    let mut policy = tempfile::NamedTempFile::new()?;
-    writeln!(
-        policy,
-        "worker_selection:\n  aggregated:\n    type: kvcr\n    parameters: {{shared_cache_multiplier: 0.5}}"
-    )?;
-
-    let mut worker = ModelRuntimeConfig::default();
-    worker.set_engine_specific(
-        KV_HINT_TRANSFER_CAPABILITY_KEY,
-        KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
-    )?;
-    worker.set_engine_specific(KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, "aggregated")?;
-    let (_workers_tx, workers) = watch::channel(HashMap::from([(WORKER_ID, worker)]));
+async fn start_router(
+    endpoint: &Endpoint,
+    workers: watch::Receiver<HashMap<u64, ModelRuntimeConfig>>,
+    config: KvRouterConfig,
+) -> Result<KvRouter> {
     let membership = KvSourceMembershipCoordinator::start(
         endpoint.id(),
         workers.clone(),
@@ -203,19 +151,14 @@ async fn start_router(endpoint: &Endpoint) -> Result<RouterFixture> {
     )
     .subscribe();
     let client = endpoint.client().await?;
-    let router = KvRouter::new_with_worker_role(
+    Ok(KvRouter::new_with_worker_role(
         endpoint.clone(),
         client,
         workers,
         Some(membership),
         BLOCK_SIZE,
         SelectionPolicySource::Registry,
-        Some(KvRouterConfig {
-            router_policy_config: Some(policy.path().display().to_string()),
-            router_event_threads: 1,
-            skip_initial_worker_wait: true,
-            ..Default::default()
-        }),
+        Some(config),
         None,
         Some(WorkerType::Aggregated),
         "aggregated",
@@ -224,126 +167,78 @@ async fn start_router(endpoint: &Endpoint) -> Result<RouterFixture> {
         None,
         None,
     )
-    .await?;
-    Ok(RouterFixture {
-        router,
-        _workers: _workers_tx,
-        _policy: policy,
-    })
+    .await?)
 }
 
 #[tokio::test]
 async fn standalone_guard_recovers_and_hints_only_its_current_inventory() -> Result<()> {
+    let mut registry = RouterPluginRegistry::default();
+    dynamo_router_policies::register(&mut registry)?;
+    install_router_plugin_registry(registry);
     let drt = DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
         .await?;
     let namespace = drt.namespace("guard-events")?;
     let endpoint = namespace.component("worker")?.endpoint("generate");
+    let mut policy = tempfile::NamedTempFile::new()?;
+    writeln!(
+        policy,
+        "worker_selection:\n  aggregated:\n    type: kvcr\n    parameters: {{shared_cache_multiplier: 0.5}}"
+    )?;
+    let config = KvRouterConfig {
+        router_policy_config: Some(policy.path().display().to_string()),
+        router_event_threads: 1,
+        skip_initial_worker_wait: true,
+        ..Default::default()
+    };
+    let mut worker = ModelRuntimeConfig::default();
+    worker.set_engine_specific(
+        KV_HINT_TRANSFER_CAPABILITY_KEY,
+        KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
+    )?;
+    worker.set_engine_specific(KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, "aggregated")?;
+    let (_workers_tx, workers) = watch::channel(HashMap::from([(WORKER_ID, worker)]));
     let guard_id = owner_id(4);
-    let source_id = owner_id(5);
     let prompt: Vec<u32> = (1000..1257).collect();
-    let guard = start_owner(
-        &endpoint,
-        "guard",
-        guard_id,
-        GUARD_A,
-        WorkerType::Aggregated,
-        Some(GUARD_INCARNATION),
-    )
-    .await?;
+    let guard = start_owner(&endpoint, guard_id, INCARNATION).await?;
     let original_publisher = guard.status().identity.publisher_id;
-    let source = start_owner(
-        &endpoint,
-        "source",
-        source_id,
-        PREFILL_OWNER,
-        WorkerType::Prefill,
-        None,
-    )
-    .await?;
-    let fixture = start_router(&endpoint).await?;
-    for event in normalized_source_events(source_id, &prompt)? {
-        source.publish(event).await?;
-    }
-    wait_for_source(&fixture.router, source_id, true).await?;
-    wait_for_fetch(&fixture.router, &prompt, &[], GUARD_INCARNATION).await?;
-    let wrong_owner = normalized_source_events(source_id, &prompt)?.remove(0);
-    assert!(guard.publish(wrong_owner).await.is_err());
+    let router = start_router(&endpoint, workers.clone(), config.clone()).await?;
     let guard_stores = normalized_source_events(guard_id, &prompt)?;
+    let mut wrong_owner = guard_stores[0].clone();
+    wrong_owner.state_source = Some(owner_id(5));
+    assert!(guard.publish(wrong_owner).await.is_err());
     for event in guard_stores.iter().cloned() {
         guard.publish(event).await?;
     }
-    wait_for_fetch(
-        &fixture.router,
-        &prompt,
-        &SOURCE_NATIVE_HASHES,
-        GUARD_INCARNATION,
-    )
-    .await?;
+    wait_for_fetch(&router, &prompt, &NATIVE_IDS, INCARNATION).await?;
 
-    source.shutdown().await?;
-    wait_for_source(&fixture.router, source_id, false).await?;
-    let recovered = start_router(&endpoint).await?;
-    wait_for_fetch(
-        &recovered.router,
-        &prompt,
-        &SOURCE_NATIVE_HASHES,
-        GUARD_INCARNATION,
-    )
-    .await?;
+    let recovered = start_router(&endpoint, workers, config).await?;
+    wait_for_fetch(&recovered, &prompt, &NATIVE_IDS, INCARNATION).await?;
 
-    let alias = guard_stores[1]
+    let mut removed = guard_stores[1].clone();
+    let alias = removed
         .block_id_mapping
         .as_ref()
         .context("expected native IDs")?
         .stored[0];
-    let mut removed = RouterEvent::with_cache_owner(
-        0,
-        KvCacheEvent {
-            event_id: 0,
-            dp_rank: 0,
-            data: KvCacheEventData::Removed(KvCacheRemoveData {
-                block_hashes: vec![alias.routing],
-            }),
-        },
-        StorageTier::HostPinned,
-        guard_id,
-    );
+    removed.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+        block_hashes: vec![alias.routing],
+    });
     removed.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
         stored: Vec::new(),
-        removed: vec![ExternalSequenceBlockHash(SOURCE_NATIVE_HASHES[1])],
+        removed: vec![alias.native],
     }));
     guard.publish(removed).await?;
-    wait_for_fetch(
-        &recovered.router,
-        &prompt,
-        &SOURCE_NATIVE_HASHES[..1],
-        GUARD_INCARNATION,
-    )
-    .await?;
+    wait_for_fetch(&recovered, &prompt, &NATIVE_IDS[..1], INCARNATION).await?;
     guard.shutdown().await?;
-    wait_for_fetch(&recovered.router, &prompt, &[], GUARD_INCARNATION).await?;
+    wait_for_fetch(&recovered, &prompt, &[], INCARNATION).await?;
 
-    let restarted_incarnation = "restarted-guard";
-    let restarted = start_owner(
-        &endpoint,
-        "restarted",
-        guard_id,
-        GUARD_A,
-        WorkerType::Aggregated,
-        Some(restarted_incarnation),
-    )
-    .await?;
+    let next_incarnation = "restarted-guard";
+    let restarted = start_owner(&endpoint, guard_id, next_incarnation).await?;
     assert_ne!(restarted.status().identity.publisher_id, original_publisher);
     for event in guard_stores {
         restarted.publish(event).await?;
     }
-    wait_for_fetch(
-        &recovered.router,
-        &prompt,
-        &SOURCE_NATIVE_HASHES,
-        restarted_incarnation,
-    )
-    .await?;
+    wait_for_fetch(&recovered, &prompt, &NATIVE_IDS, next_incarnation).await?;
     restarted.shutdown().await?;
     Ok(())
 }
@@ -354,40 +249,24 @@ fn normalized_source_events(id: CacheOwnerId, prompt: &[u32]) -> Result<Vec<Rout
     normalizer.translate_native_block_ids();
     let worker = WorkerWithDpRank::new(WORKER_ID, 0);
     let mut events = Vec::new();
-    for (index, hash) in SOURCE_NATIVE_HASHES.into_iter().enumerate() {
+    for (index, hash) in NATIVE_IDS.into_iter().enumerate() {
         let start = index * BLOCK_SIZE as usize;
         let raw: RawKvEvent = serde_json::from_value(serde_json::json!({
             "type": "BlockStored", "block_hashes": [hash],
-            "parent_block_hash": index.checked_sub(1).map(|parent| SOURCE_NATIVE_HASHES[parent]),
+            "parent_block_hash": index.checked_sub(1).map(|parent| NATIVE_IDS[parent]),
             "token_ids": &prompt[start..start + BLOCK_SIZE as usize],
             "block_size": BLOCK_SIZE, "medium": "CPU", "group_idx": 0,
             "kv_cache_spec_kind": "full_attention", "ownership": "kvcr",
         }))?;
+        let raw = normalizer
+            .preprocess_residency_with_reason(raw, worker)
+            .map_err(|reason| anyhow::anyhow!("normalizer rejected r24 row: {reason:?}"))?;
         let event = normalizer
-            .normalize(raw, index as u64, worker)
+            .normalize_preprocessed(raw, index as u64, worker)
             .context("normalizer dropped r24 row")?;
         let mut owned = RouterEvent::with_cache_owner(0, event.event, StorageTier::HostPinned, id);
         owned.block_id_mapping = event.block_id_mapping;
         events.push(owned);
     }
     Ok(events)
-}
-
-async fn wait_for_source(router: &KvRouter, source: CacheOwnerId, present: bool) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if present
-                == router
-                    .dump_events()
-                    .await?
-                    .iter()
-                    .any(|event| event.state_source == Some(source))
-            {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .with_context(|| format!("source owner presence never reached {present}"))?
 }

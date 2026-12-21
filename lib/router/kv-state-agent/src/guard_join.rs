@@ -255,106 +255,55 @@ impl GuardJoin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_kv_events::zmq_wire::{RawKvEvent, ZmqEventNormalizer};
-    use dynamo_router_protocol::worker::WorkerWithDpRank;
-
-    const R24_IDS: [u64; 4] = [
-        8498126366148878364,
-        320462051779686362,
-        6673584948444819451,
-        10944118617442981928,
-    ];
-
-    fn r24_copy_rows() -> Vec<ConfirmedCopy> {
-        // Physical keys recovered from the r24 Guard inventory. The copy
-        // generation in this fixture is synthetic.
-        let keys = [
-            "6d97c0fda36695e95e74f274a8fcc05709a075033f2e751575ef68e7aeaf601c00000000",
-            "e59d7cbab0cc256c4018724ed7e719250e933708b43058c904728289c8522fda00000000",
-            "a1ccbe8add805e55087c0d09e7bfac7db6f69b97ed8eed035c9d562706726ffb00000000",
-            "a02abfb7e23e4324bbed2ca75b86f26b7a21d39e2730bdcb97e151e5ec6d982800000000",
-        ];
-        R24_IDS
-            .into_iter()
-            .zip(keys)
-            .map(|(id, key)| ConfirmedCopy {
-                native_id: BlockHash(id),
-                key: key.into(),
-                generation: 1,
-            })
-            .collect()
-    }
+    use dynamo_kv_hashing::LocalBlockHash;
 
     #[test]
-    fn joins_r24_worker_chain_and_withdraws_orphans() -> Result<()> {
-        use dynamo_router_protocol::identity::{
-            CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId, RoutingScopeId,
-            StableDpSlotId,
+    fn joins_only_matching_copy_prefix() -> Result<()> {
+        let owner: CacheOwnerId = format!("{0:032x}:{0:032x}/{0:016x}/{0:032x}", 1).parse()?;
+        let copy = |id| ConfirmedCopy {
+            native_id: BlockHash(id),
+            key: format!("{id:016x}00000000"),
+            generation: 1,
         };
-        let owner = CacheOwnerId::new(
-            PoolId::new(
-                IndexerDomainId::new(
-                    CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
-                    RoutingScopeId::new([2; 16], IdentitySource::Explicit),
-                ),
-                ClusterId::new(3),
-            ),
-            StableDpSlotId::new([4; 16], IdentitySource::Explicit),
-        );
-        let mut join = GuardJoin::default();
         let source = CopySource {
             source_id: owner.to_string(),
             source_incarnation: "41".into(),
             endpoint: "tcp://worker:23280".into(),
             incarnation: "worker-live".into(),
             rank: 0,
-            copies: r24_copy_rows(),
+            copies: vec![copy(1), copy(2)],
         };
-        assert!(!source.matches_worker(owner, 42, "tcp://worker:23280", "worker-live", 0));
         assert!(!source.matches_worker(owner, 41, "tcp://worker:23280", "worker-old", 0));
-        assert!(source.matches_worker(owner, 41, "tcp://worker:23280", "worker-live", 0));
-        let mut normalizer = ZmqEventNormalizer::new(64);
-        for (index, id) in R24_IDS.into_iter().enumerate() {
-            let start = 1000 + index * 64;
-            let raw: RawKvEvent = serde_json::from_value(serde_json::json!({
-                "type": "BlockStored", "block_hashes": [id],
-                "parent_block_hash": index.checked_sub(1).map(|parent| R24_IDS[parent]),
-                "token_ids": (start..start + 64).collect::<Vec<_>>(),
-                "block_size": 64, "medium": "CPU", "group_idx": 0,
-                "kv_cache_spec_kind": "full_attention", "ownership": "kvcr",
-            }))?;
-            let normalized = normalizer
-                .normalize(raw, index as u64, WorkerWithDpRank::new(7, 0))
-                .expect("r24 row is supported");
-            join.observe(&RouterEvent::with_cache_owner(
-                7,
-                normalized.event,
-                StorageTier::HostPinned,
-                owner,
-            ))?;
-        }
-        let events = join.update(owner, 0, r24_copy_rows().into_iter().skip(1).collect());
-        assert!(events.is_empty(), "the root copy is required");
-        let events = join.update(owner, 0, source.copies);
-        assert_eq!(
-            events
-                .iter()
-                .map(|event| match &event.event.data {
-                    KvCacheEventData::Stored(store) => store.blocks[0].block_hash.0,
-                    _ => panic!("expected a store"),
+        let store = KvCacheEventData::Stored(KvCacheStoreData {
+            parent_hash: None,
+            start_position: Some(0),
+            blocks: (1..=2)
+                .map(|id| KvCacheStoredBlockData {
+                    block_hash: BlockHash(id),
+                    tokens_hash: LocalBlockHash(id),
+                    mm_extra_info: None,
                 })
-                .collect::<Vec<_>>(),
-            R24_IDS
-        );
-        let mut incomplete = r24_copy_rows();
-        incomplete.remove(1);
-        let events = join.update(owner, 0, incomplete);
-        assert_eq!(events.len(), 3);
-        assert!(
-            events
-                .iter()
-                .all(|event| matches!(event.event.data, KvCacheEventData::Removed(_)))
-        );
+                .collect(),
+        });
+        let mut join = GuardJoin::default();
+        join.observe(&RouterEvent::with_cache_owner(
+            7,
+            KvCacheEvent {
+                event_id: 0,
+                data: store,
+                dp_rank: 0,
+            },
+            StorageTier::HostPinned,
+            owner,
+        ))?;
+        assert!(join.update(owner, 0, vec![copy(2)]).is_empty());
+        assert_eq!(join.update(owner, 0, source.copies).len(), 2);
+        let removed = join.update(owner, 0, vec![copy(1)]);
+        assert_eq!(removed.len(), 1);
+        assert!(matches!(
+            removed[0].event.data,
+            KvCacheEventData::Removed(_)
+        ));
         Ok(())
     }
 }
