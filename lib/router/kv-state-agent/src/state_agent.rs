@@ -394,7 +394,9 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
 
     async fn publish_standalone_owner(&mut self, mut event: RouterEvent) -> Result<()> {
         if self.cache_owner_domain_failed {
-            anyhow::bail!("standalone cache owner is unready after a local index failure");
+            anyhow::bail!(
+                "standalone cache owner is unready after an index or publication failure"
+            );
         }
         event.event.event_id = self.next_outbound_id;
         self.next_outbound_id = self
@@ -406,8 +408,15 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             self.publish_status();
             return Err(error).context("failed to admit standalone cache owner event locally");
         }
+        let removes_blocks = matches!(event.event.data, KvCacheEventData::Removed(_));
         let result = self.publisher.publish_events(&[event]).await;
-        self.status.store_outbound_cursor(self.outbound_cursor());
+        if removes_blocks && result.is_err() {
+            // Discovery withdrawal invalidates routers that missed the eviction.
+            self.cache_owner_domain_failed = true;
+            self.publish_status();
+        } else {
+            self.status.store_outbound_cursor(self.outbound_cursor());
+        }
         result.context("failed to publish standalone cache owner event")
     }
 
@@ -3065,6 +3074,74 @@ mod tests {
         published
             .iter()
             .any(|event| matches!(event.event.data, KvCacheEventData::Removed(_)))
+    }
+
+    #[tokio::test]
+    async fn standalone_owner_retires_if_removal_cannot_be_published() {
+        let owner = cache_owner_id();
+        let identity = KvStateAgentIdentity {
+            cache_owner_id: owner,
+            publisher_id: 41,
+            protocol_version: KvStateProtocolVersion::V2,
+        };
+        let status = Arc::new(KvStateAgentStatusCell::new(KvStateAgentStatus {
+            identity: identity.clone(),
+            attachment: None,
+            cache_owner_ready: true,
+            outbound_cursor: 0,
+        }));
+        let sink = RecordingSink::default();
+        let (_control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
+        let (_ingress_tx, ingress_rx) = mpsc::unbounded_channel();
+        let mut coordinator = Coordinator {
+            publisher: sink.clone(),
+            local_indexer: Arc::new(LocalKvIndexer::new(
+                CancellationToken::new(),
+                4,
+                Arc::new(KvIndexerMetrics::new_unregistered()),
+                32,
+            )),
+            identity,
+            slot_dp_rank: 3,
+            process_local_inventory: false,
+            status: status.clone(),
+            withdrawal_tx: mpsc::unbounded_channel().0,
+            control_rx,
+            ingress_rx,
+            attachment: None,
+            ingress_generation: None,
+            next_outbound_id: 1,
+            next_attachment_generation: 1,
+            source_cursor: SourceCursorState::default(),
+            dedup: EventDedupFilter::new(),
+            worker_domain_failed: false,
+            cache_owner_domain_failed: false,
+            source_failed: false,
+        };
+        let worker = WorkerWithDpRank::new(17, 3);
+        let mut event = RouterEvent::with_cache_owner(
+            worker.worker_id,
+            store(worker, ResidencyDomain::CacheOwner, None, 101, 11).event,
+            StorageTier::HostPinned,
+            owner,
+        );
+        coordinator
+            .publish_standalone_owner(event.clone())
+            .await
+            .unwrap();
+        event.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+            block_hashes: vec![ExternalSequenceBlockHash(101)],
+        });
+        sink.fail.store(true, Ordering::Relaxed);
+        let (response, received) = oneshot::channel();
+        assert!(
+            coordinator
+                .handle_control(ControlCommand::PublishStandaloneOwner { event, response })
+                .await
+        );
+        assert!(received.await.unwrap().is_err());
+        assert!(!status.load().cache_owner_ready);
+        assert_eq!(status.load().outbound_cursor, 2);
     }
 
     #[tokio::test]

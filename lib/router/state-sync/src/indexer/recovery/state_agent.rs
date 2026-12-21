@@ -2601,25 +2601,27 @@ mod tests {
         }))
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn guard_cut_expired_while_queued_does_not_restore_lease() {
+    async fn assert_guard_cut_expiry(during_admission: bool, expected_error: &str) {
         let guard = owner(4);
+        let source = owner(5);
         let (_, indexer) = test_indexer();
         let ingest = bound_ingest(guard, 41, None, None);
-        let runtime = HashMap::from([(
-            guard,
-            OwnerRuntime {
-                publisher_id: Some(41),
-                ingest: Some(ingest.clone()),
-                attachment_generation: None,
-                last_worker: None,
-                ready: false,
-                attached_worker: None,
-                router_hint_source: None,
-                hint_ready: true,
-                revision: OwnerRevision::default(),
-            },
-        )]);
+        let source_ingest = bound_ingest(source, 51, None, None);
+        let binding = |publisher_id, ingest| OwnerRuntime {
+            publisher_id: Some(publisher_id),
+            ingest: Some(ingest),
+            attachment_generation: None,
+            last_worker: None,
+            ready: false,
+            attached_worker: None,
+            router_hint_source: None,
+            hint_ready: true,
+            revision: OwnerRevision::default(),
+        };
+        let runtime = HashMap::from([
+            (guard, binding(41, ingest.clone())),
+            (source, binding(51, source_ingest.clone())),
+        ]);
         let fence = Arc::new(Mutex::new(ProjectionFence::default()));
         let (withdrawn, _) = mpsc::unbounded_channel();
         let (ingress, mut commands) =
@@ -2634,22 +2636,40 @@ mod tests {
                     guard_residency::GuardResidencySnapshot {
                         guard_incarnation: "41".into(),
                         sequence: 1,
-                        sources: vec![],
+                        sources: vec![guard_residency::GuardResidencyPrefix {
+                            source_id: source.to_string(),
+                            source_incarnation: "51".into(),
+                            hashes: vec![ExternalSequenceBlockHash(7)],
+                        }],
                     },
                     Some(deadline),
                 )
                 .await
         });
         let command = commands.recv().await.unwrap();
-        tokio::time::advance(Duration::from_secs(2)).await;
-        guards
-            .apply(command, &indexer, &runtime, &fence, &withdrawn)
-            .await;
+        {
+            let source_lock = source_ingest.lock().await;
+            let mut apply =
+                std::pin::pin!(guards.apply(command, &indexer, &runtime, &fence, &withdrawn));
+            if during_admission {
+                // Hold the source ingest guard after admission has started.
+                assert!(futures::poll!(apply.as_mut()).is_pending());
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+            drop(source_lock);
+            apply.await;
+        }
 
         let error = reply.await.unwrap().unwrap_err();
-        assert_eq!(error.to_string(), "Guard snapshot expired before admission");
+        assert_eq!(error.to_string(), expected_error);
         assert!(guards.next_expiry().is_none());
-        assert!(!ingest.lock().await.guard_snapshot);
+        assert_eq!(ingest.lock().await.guard_snapshot, during_admission);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guard_cut_expired_while_queued_or_applying_is_rejected() {
+        assert_guard_cut_expiry(false, "Guard snapshot expired before admission").await;
+        assert_guard_cut_expiry(true, "Guard snapshot expired during admission").await;
     }
 
     fn live_ingest(

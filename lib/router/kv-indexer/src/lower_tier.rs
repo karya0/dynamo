@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 
 use dashmap::DashMap;
+use dynamo_kv_events::event::BlockIdMapping;
 use dynamo_router_protocol::identity::CacheOwnerId;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
@@ -949,7 +950,7 @@ impl LowerTierIndexer {
         prefix: ResolvedResidency,
     ) -> Result<(), KvRouterError> {
         let owner = ResidencyOwner::cache_owner(owner);
-        let ResolvedResidency { store, aliases } = prefix;
+        let ResolvedResidency { store, mut aliases } = prefix;
         if let Some(aliases) = &aliases
             && !self
                 .native_block_ids
@@ -960,10 +961,31 @@ impl LowerTierIndexer {
 
         let indexed_owner = IndexedResidencyOwner::from_exact(owner);
         let existing = worker_blocks.get(&indexed_owner);
-        if existing.is_some()
-            && self.native_block_ids.has_source_aliases(owner) != aliases.is_some()
-        {
-            return Err(KvRouterError::IndexerDroppedRequest);
+        if let Some(existing) = existing {
+            match (
+                &mut aliases,
+                self.native_block_ids.has_source_aliases(owner),
+            ) {
+                (Some(aliases), false) => {
+                    // Other publishers can enable routing IDs after this owner
+                    // admitted native-only blocks. Preserve those as identity
+                    // mappings, and reject a conflicting reinterpretation.
+                    for alias in aliases.iter() {
+                        if alias.native != alias.routing
+                            && (existing.blocks.contains_key(&alias.native)
+                                || existing.blocks.contains_key(&alias.routing))
+                        {
+                            return Err(KvRouterError::IndexerDroppedRequest);
+                        }
+                    }
+                    aliases.extend(existing.blocks.keys().copied().map(|hash| BlockIdMapping {
+                        native: hash,
+                        routing: hash,
+                    }));
+                }
+                (None, true) => return Err(KvRouterError::IndexerDroppedRequest),
+                _ => {}
+            }
         }
         let added: Vec<_> = store
             .blocks

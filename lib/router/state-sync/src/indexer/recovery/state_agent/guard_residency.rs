@@ -488,7 +488,8 @@ impl GuardResidencies {
 
         state.sequence = sequence;
         let mut projection = fence.lock().await;
-        if admission_deadline <= Instant::now() {
+        let expired = admission_deadline <= Instant::now();
+        if expired {
             drop(projection);
             clear_cache_owner(indexer, owner, 0)
                 .await
@@ -497,6 +498,7 @@ impl GuardResidencies {
             projection = fence.lock().await;
         }
         projection.restore_guard(indexer, owner, target, published);
+        ensure!(!expired, "Guard snapshot expired during admission");
         Ok(())
     }
 }

@@ -211,6 +211,7 @@ async fn copied_residency_survives_source_reset_and_removes_by_native_id() {
         }
         let [root, suffix, fork] = [501, 502, 503].map(ExternalSequenceBlockHash);
         let hashes = [root, suffix];
+        let reversed = [suffix, root];
         let copy = |hashes| index.add_cache_owner_residency(source, owner, hashes);
         assert!(matches!(
             copy(&hashes).await,
@@ -236,7 +237,20 @@ async fn copied_residency_survives_source_reset_and_removes_by_native_id() {
                 Err(crate::KvRouterError::BlockNotFound)
             ));
         }
-        let reversed = [suffix, root];
+        copy(&hashes[..1]).await.unwrap();
+        // A new translating publisher must not block the native-only owner's
+        // extension or change the native hashes of its already copied blocks.
+        let mut other_normalizer = ZmqEventNormalizer::new(BLOCK as u32);
+        other_normalizer.translate_native_block_ids();
+        apply(
+            &index,
+            routed(
+                &mut other_normalizer,
+                WorkerWithDpRank::new(99, 0),
+                on(stored(None, &[block(701, text(700))]), "CPU"),
+            ),
+        )
+        .await;
         copy(&reversed).await.unwrap();
         index
             .reset_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
@@ -250,14 +264,6 @@ async fn copied_residency_survives_source_reset_and_removes_by_native_id() {
             Err(crate::KvRouterError::BlockNotFound)
         ));
 
-        // Translation elsewhere must not retag the existing native-only owner.
-        normalizer.translate_native_block_ids();
-        let other = WorkerWithDpRank::new(99, 0);
-        apply(
-            &index,
-            routed(&mut normalizer, other, store(&[701, 702], "CPU")),
-        )
-        .await;
         index
             .remove_cache_owner_residency(owner, &[suffix])
             .await
