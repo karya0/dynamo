@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import signal
+from pathlib import Path
 from typing import Any
 
 import uvloop
@@ -37,6 +38,14 @@ def parse_args() -> argparse.Namespace:
             "topic per source."
         ),
     )
+    parser.add_argument(
+        "--guard-copy-config",
+        type=Path,
+        help=(
+            "JSON file that describes a KVCR Guard's residency feed. The process then "
+            "publishes the blocks of that Guard and hosts no slots."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -53,6 +62,21 @@ class HostDiagnostics:
         yield status
 
 
+async def run_guard(runtime: DistributedRuntime, namespace: str, config: Path) -> None:
+    loop = asyncio.get_running_loop()
+    signals = (signal.SIGTERM, signal.SIGINT)
+    for sig in signals:
+        loop.add_signal_handler(sig, runtime.shutdown)
+    try:
+        # Returns once the runtime shuts down and the Guard's blocks are withdrawn.
+        await KvStateAgentHost.run_guard(
+            runtime.endpoint(f"{namespace}.kv_state_agent.guard"), config.read_text()
+        )
+    finally:
+        for sig in signals:
+            loop.remove_signal_handler(sig)
+
+
 @dynamo_worker()
 async def worker(runtime: DistributedRuntime) -> None:
     args = parse_args()
@@ -62,6 +86,9 @@ async def worker(runtime: DistributedRuntime) -> None:
         raise ValueError("--slots-per-socket must be greater than zero")
 
     namespace = os.environ.get("DYN_NAMESPACE", "dynamo")
+    if args.guard_copy_config is not None:
+        await run_guard(runtime, namespace, args.guard_copy_config)
+        return
     host = KvStateAgentHost(
         runtime.endpoint(f"{namespace}.kv_state_agent.control"),
         args.max_slots,
