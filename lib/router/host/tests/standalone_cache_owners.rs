@@ -400,6 +400,10 @@ async fn router_hints_every_block_of_a_full_guard() -> Result<()> {
             eprintln!("LARGE t={:?} hinted={hinted}", started.elapsed());
             reported = hinted;
         }
+        if producer.is_finished() {
+            eprintln!("LARGE producer ended by t={:?}", started.elapsed());
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     eprintln!("LARGE end t={:?} hinted={hinted} of {BLOCKS}", started.elapsed());
