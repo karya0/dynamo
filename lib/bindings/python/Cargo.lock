@@ -2588,6 +2588,7 @@ dependencies = [
  "blake3",
  "dynamo-backend-common",
  "dynamo-kv-events",
+ "dynamo-kv-hashing",
  "dynamo-kv-indexer",
  "dynamo-router-protocol",
  "dynamo-runtime",
