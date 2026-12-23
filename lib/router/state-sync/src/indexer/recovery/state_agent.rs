@@ -42,7 +42,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::membership::kv_state_agent::{
     KV_STATE_ATTACHMENT_TOPIC_V2, KV_STATE_EVENT_TOPIC_V2, KV_STATE_SOURCE_TOPIC_V2,
-    KvStateAttachmentAdvertisement, KvStateSourceAdvertisement, attachment_record_id,
+    KvStateAttachmentAdvertisement, KvStateIngressProtocol, KvStateSourceAdvertisement,
+    attachment_record_id,
 };
 use crate::{
     direct_zmq_fan_in::{
@@ -173,6 +174,17 @@ struct RecoveryRetryFence {
     attachment: Option<KvStateAttachmentAdvertisement>,
     revision: OwnerRevision,
     activation_expected: bool,
+}
+
+impl RecoveryRetryFence {
+    /// Whether a finished recovery left `state` short of the readiness it was meant to reach.
+    fn missed_readiness(&self, state: &OwnerRuntime) -> bool {
+        // A standalone owner that published during recovery can report a cursor ahead of the
+        // events received here. No attachment or worker change will plan it again.
+        let standalone =
+            self.source.ingress_protocol == KvStateIngressProtocol::StandaloneResidencyV1;
+        (self.activation_expected && !state.ready) || (standalone && !state.hint_ready)
+    }
 }
 
 struct RetryTimer {
@@ -933,7 +945,7 @@ async fn run_state_agent_router(
                     .filter(|state| state.publisher_id == Some(publisher_id))
                 {
                     Some(state) => {
-                        (retry_fence.activation_expected && !state.ready)
+                        retry_fence.missed_readiness(state)
                             || match &state.ingest {
                                 Some(ingest) => ingest.lock().await.recovery_required,
                                 None => true,
@@ -2495,6 +2507,7 @@ mod tests {
         let endpoint = source.kv_state_endpoint.clone();
         for protocol in [
             KvStateIngressProtocol::VllmResidencyV1,
+            KvStateIngressProtocol::StandaloneResidencyV1,
             KvStateIngressProtocol::SglangHiCacheV1,
             KvStateIngressProtocol::FrameworkV1,
         ] {
@@ -2642,6 +2655,24 @@ mod tests {
             &attachments,
             revision,
         ));
+    }
+
+    #[test]
+    fn only_a_standalone_owner_retries_until_its_hints_are_ready() {
+        let mut state = ready_runtime(WorkerWithDpRank::new(17, 3));
+        state.ready = false;
+        let mut fence = RecoveryRetryFence {
+            source: source_advertisement(owner(4)),
+            attachment: None,
+            revision: OwnerRevision::default(),
+            activation_expected: false,
+        };
+        assert!(!fence.missed_readiness(&state));
+
+        fence.source.ingress_protocol = KvStateIngressProtocol::StandaloneResidencyV1;
+        assert!(fence.missed_readiness(&state));
+        state.hint_ready = true;
+        assert!(!fence.missed_readiness(&state));
     }
 
     #[tokio::test(start_paused = true)]

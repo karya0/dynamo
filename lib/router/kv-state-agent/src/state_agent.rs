@@ -31,7 +31,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData};
+use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
 use dynamo_kv_events::placement::PlacementEvent;
 use dynamo_kv_events::residency::{ResidencyDomain, ResidencyOwner, StorageTier};
 use dynamo_kv_events::zmq_wire::{
@@ -251,6 +251,10 @@ enum ControlCommand {
         generation: u64,
         response: oneshot::Sender<()>,
     },
+    PublishStandalone {
+        event: RouterEvent,
+        response: oneshot::Sender<Result<()>>,
+    },
     Shutdown {
         response: oneshot::Sender<()>,
     },
@@ -359,11 +363,40 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 let _ = response.send(());
                 false
             }
+            ControlCommand::PublishStandalone { event, response } => {
+                let result = self.publish_standalone_owner(event).await;
+                let failed = result.is_err();
+                let _ = response.send(result);
+                failed
+            }
             ControlCommand::Shutdown { response } => {
                 let _ = response.send(());
                 true
             }
         }
+    }
+
+    async fn publish_standalone_owner(&mut self, mut event: RouterEvent) -> Result<()> {
+        event.event.event_id = self.next_outbound_id;
+        self.next_outbound_id += 1;
+        let result = async {
+            admit_local_event(Some(&self.local_indexer), &event)
+                .await
+                .context("failed to admit standalone cache owner event locally")?;
+            self.publisher
+                .publish_events(&[event])
+                .await
+                .context("failed to publish standalone cache owner event")
+        }
+        .await;
+        if result.is_ok() {
+            self.status.store_outbound_cursor(self.outbound_cursor());
+        } else {
+            // The recovery index and the live stream may now disagree.
+            self.cache_owner_domain_failed = true;
+            self.publish_status();
+        }
+        result
     }
 
     async fn attach(&mut self, attachment: &mut Attachment) -> Result<()> {
@@ -1311,6 +1344,58 @@ impl Drop for KvStateAgent {
         {
             supervisor.abort();
         }
+    }
+}
+
+/// A cache owner with no engine attached, such as a KVCR Guard.
+///
+/// Routers can hint its blocks as a KV source, and never route requests to it. Call
+/// [`shutdown`](Self::shutdown) before dropping it, so that its discovery record is withdrawn.
+pub struct StandaloneCacheOwner(KvStateAgent);
+
+impl StandaloneCacheOwner {
+    pub async fn start(
+        endpoint: Endpoint,
+        kv_state_endpoint: EndpointId,
+        slot: KvStateAgentSlotConfig,
+        kv_block_size: u32,
+    ) -> Result<Self> {
+        KvStateAgent::start(KvStateAgentConfig {
+            endpoint,
+            kv_state_endpoint,
+            slot,
+            kv_block_size,
+            ingress_protocol: KvStateIngressProtocol::StandaloneResidencyV1,
+            process_local_inventory: false,
+            sockets: KvStateAgentSockets::default(),
+        })
+        .await
+        .map(Self)
+    }
+
+    /// Publish one Stored or Removed event of this owner. The owner assigns the event ID.
+    ///
+    /// A failure is final: every later call fails, and the caller must shut the owner down.
+    pub async fn publish(&self, event: RouterEvent) -> Result<()> {
+        if event.state_source != Some(self.0.identity.cache_owner_id)
+            || event.event.dp_rank != self.0.slot_dp_rank
+            || event.resolved_residency_domain() != Ok(ResidencyDomain::CacheOwner)
+        {
+            anyhow::bail!("event does not belong to this standalone cache owner");
+        }
+        let (response, received) = oneshot::channel();
+        self.0
+            .control_tx
+            .send(ControlCommand::PublishStandalone { event, response })
+            .await
+            .context("standalone cache owner is closed")?;
+        received
+            .await
+            .context("standalone cache owner closed before publishing")?
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
+        self.0.shutdown().await
     }
 }
 

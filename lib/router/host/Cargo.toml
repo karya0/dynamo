@@ -61,6 +61,7 @@ uuid = { workspace = true }
 [dev-dependencies]
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-kv-router = { workspace = true, features = ["testing"] }
+dynamo-kv-state-agent = { workspace = true }
 dynamo-preprocessor = { workspace = true }
 dynamo-runtime = { workspace = true, features = ["testing"] }
 dynamo-state-sync = { workspace = true, features = ["testing"] }

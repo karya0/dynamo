@@ -21,7 +21,7 @@ pub use attachment_owner::{KvStateAttachmentDescriptor, KvStateAttachmentOwner};
 pub use guard_join::GuardJoin;
 pub use state_agent::{
     KvStateAgent, KvStateAgentAttachmentConfig, KvStateAgentConfig, KvStateAgentSlotConfig,
-    KvStateAgentSockets, KvStateAgentVllmSource, resolve_stable_dp_slot_id,
+    KvStateAgentSockets, KvStateAgentVllmSource, StandaloneCacheOwner, resolve_stable_dp_slot_id,
 };
 pub use state_agent_host::{
     DEFAULT_KV_STATE_AGENT_MAX_SLOTS, DEFAULT_KV_STATE_AGENT_SLOTS_PER_SOCKET, KvStateAgentHost,
