@@ -13,10 +13,12 @@
 //! never depends on `dynamo-llm`.
 
 mod attachment_owner;
+mod guard_join;
 mod state_agent;
 mod state_agent_host;
 
 pub use attachment_owner::{KvStateAttachmentDescriptor, KvStateAttachmentOwner};
+pub use guard_join::GuardJoin;
 pub use state_agent::{
     KvStateAgent, KvStateAgentAttachmentConfig, KvStateAgentConfig, KvStateAgentSlotConfig,
     KvStateAgentSockets, KvStateAgentVllmSource, resolve_stable_dp_slot_id,
