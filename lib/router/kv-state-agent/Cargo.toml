@@ -38,3 +38,4 @@ tracing = { workspace = true }
 # `KvStateAgentStatusCell::snapshot`, a test-only handle.
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 rmp-serde = { workspace = true }
+tempfile = { workspace = true }

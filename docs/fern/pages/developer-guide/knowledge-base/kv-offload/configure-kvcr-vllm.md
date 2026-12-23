@@ -166,6 +166,53 @@ Stop the worker from [Start a Worker](#start-a-worker) first: the Guard worker b
    | `DYN_SYSTEM_PORT` | `8081` | `8082` |
    | `cache_owner_ids` last segment | `...0000` | `...0001` |
 
+## Hint Blocks Held by a Capacity-Only Guard
+
+> [!NOTE]
+> **Experimental.** Needs a KVCR build whose Guard service has the `--residency-copy-feed-path` option.
+
+A [capacity-only Guard](https://github.com/ai-dynamo/kvcr/blob/main/docs/dev-guide.md) has no worker, so no engine reports its blocks. It lists them in a file instead, its residency feed. A second `dynamo.kv_state_agent` process reads that file and publishes the blocks as a cache owner of their own, so the router can name the Guard in fetch hints. It never routes requests to the Guard.
+
+Dynamo does not fill the Guard. Whatever sends it blocks (KVCR `kv.prefetch` or `kv.move`) must be configured with the address set by the Guard's `--control-advertise-host` and `--control-port`. Do not read that address from the feed: the file does not exist until the Guard accepts its first blocks.
+
+Before you start:
+
+- Upgrade every router first. An older router ignores the Guard, and briefly drops its other cache owners each time a Guard starts or stops.
+- Run aggregated workers that use the [KV state agent](kvcr.md#the-kv-state-agent). The router sends hints only between workers of the same type, and the Guard counts as aggregated.
+- Set the same compatibility digest on the Guard and on every worker.
+
+1. Start the Guard with `--residency-copy-feed-path /run/kvcr-guard/feed.json --vllm-group-count 1` on the host, or in the Pod, that will run step 3.
+
+2. Describe the Guard in a file, here `guard.json`:
+
+   ```json
+   {
+     "copy_feed": "/run/kvcr-guard/feed.json",
+     "kv_state_endpoint": "dynamo/backend/generate",
+     "owner_id": "01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/00000000000000000000000000000100",
+     "block_size": 64
+   }
+   ```
+
+   | Field | Meaning |
+   |---|---|
+   | `copy_feed` | The file from step 1. |
+   | `kv_state_endpoint` | The workers' endpoint, as `namespace/component/endpoint`. The namespace must be this process's `DYN_NAMESPACE`. |
+   | `owner_id` | The Guard's cache owner ID. Copy a worker's `cache_owner_ids` value and change only the last segment, to one that no worker or other Guard uses. |
+   | `block_size` | The workers' `--block-size`. |
+
+3. Start one process per Guard, before the workers fill their caches. It ignores the slot options:
+
+   ```bash
+   python3 -m dynamo.kv_state_agent --guard-copy-config guard.json
+   ```
+
+Limits:
+
+- The process learns what each block contains from the workers' KV events and cannot replay them. After it restarts, a block gets hints again only once a worker stores it again.
+- When the feed is missing or 3 seconds old, the process withdraws all of the Guard's blocks, and publishes the full list again when the feed is fresh. Until a withdrawal reaches the router, a hint can name a block that is gone; the worker then computes it.
+- The Guard has no topology domain. A worker whose `kv_transfer_domain` is required gets no hints for it.
+
 ## Configuration Reference
 
 Fields of the KVCR entry in `secondary_tiers`:

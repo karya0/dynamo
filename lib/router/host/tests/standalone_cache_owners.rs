@@ -3,7 +3,7 @@
 
 //! A router hints blocks held by a cache owner that has no engine, such as a KVCR Guard.
 
-use std::{collections::HashMap, io::Write, time::Duration};
+use std::{collections::HashMap, io::Write, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use dynamo_kv_events::{
@@ -18,7 +18,9 @@ use dynamo_kv_hints::{
 };
 use dynamo_kv_indexer::RouterHintSourceMetadata;
 use dynamo_kv_router::{config::KvRouterConfig, plugins::RouterPluginRegistry};
-use dynamo_kv_state_agent::{GuardJoin, KvStateAgentSlotConfig, StandaloneCacheOwner};
+use dynamo_kv_state_agent::{
+    GuardJoin, KvStateAgentSlotConfig, StandaloneCacheOwner, run_guard_producer,
+};
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_router_host::{
     FindBestMatchOutcome, KvRouter, SelectionPolicySource, plugins::install_router_plugin_registry,
@@ -33,10 +35,11 @@ use dynamo_router_protocol::{
 };
 use dynamo_runtime::{
     DistributedRuntime, Runtime, component::Endpoint, distributed::DistributedConfig,
-    traits::DistributedRuntimeProvider,
+    traits::DistributedRuntimeProvider, transports::event_plane::EventPublisher,
 };
 use dynamo_state_sync::membership::{
-    KvSourceMembershipCoordinator, kv_state_agent::RouterHintAdvertisement,
+    KvSourceMembershipCoordinator,
+    kv_state_agent::{KV_STATE_EVENT_TOPIC_V2, RouterHintAdvertisement},
 };
 use tokio::sync::watch;
 
@@ -189,10 +192,13 @@ fn engine_stores(id: CacheOwnerId, prompt: &[u32]) -> Result<Vec<RouterEvent>> {
     Ok(events)
 }
 
-#[tokio::test]
-async fn router_hints_only_the_current_inventory_of_a_standalone_owner() -> Result<()> {
+/// A worker endpoint in its own runtime, and a router configuration that sends fetch hints.
+async fn serving_endpoint(
+    policy: &mut tempfile::NamedTempFile,
+) -> Result<(Endpoint, KvRouterConfig)> {
     let mut registry = RouterPluginRegistry::default();
     dynamo_router_policies::register(&mut registry)?;
+    // The tests of this binary share one registry; later calls change nothing.
     install_router_plugin_registry(registry);
     let drt = DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
         .await?;
@@ -200,7 +206,6 @@ async fn router_hints_only_the_current_inventory_of_a_standalone_owner() -> Resu
         .namespace("guard-events")?
         .component("worker")?
         .endpoint("generate");
-    let mut policy = tempfile::NamedTempFile::new()?;
     writeln!(
         policy,
         "worker_selection:\n  aggregated:\n    type: kvcr\n    parameters: {{shared_cache_multiplier: 0.5}}"
@@ -211,13 +216,24 @@ async fn router_hints_only_the_current_inventory_of_a_standalone_owner() -> Resu
         skip_initial_worker_wait: true,
         ..Default::default()
     };
+    Ok((endpoint, config))
+}
+
+fn one_worker() -> Result<HashMap<u64, ModelRuntimeConfig>> {
     let mut worker = ModelRuntimeConfig::default();
     worker.set_engine_specific(
         KV_HINT_TRANSFER_CAPABILITY_KEY,
         KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
     )?;
     worker.set_engine_specific(KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, "aggregated")?;
-    let (_workers_tx, workers) = watch::channel(HashMap::from([(WORKER_ID, worker)]));
+    Ok(HashMap::from([(WORKER_ID, worker)]))
+}
+
+#[tokio::test]
+async fn router_hints_only_the_current_inventory_of_a_standalone_owner() -> Result<()> {
+    let mut policy = tempfile::NamedTempFile::new()?;
+    let (endpoint, config) = serving_endpoint(&mut policy).await?;
+    let (_workers_tx, workers) = watch::channel(one_worker()?);
     let prompt: Vec<u32> = (1000..1257).collect();
     let guard_id = owner_id(4);
     let mut join = GuardJoin::new(guard_id, 0);
@@ -253,4 +269,82 @@ async fn router_hints_only_the_current_inventory_of_a_standalone_owner() -> Resu
     }
     wait_for_fetch(&recovered, &prompt, &NATIVE_IDS).await?;
     restarted.shutdown().await
+}
+
+/// Rewrite the feed like a running Guard while `cut` holds a list, and store `events` over and
+/// over like a busy engine, because the producer cannot replay what it did not hear.
+async fn feed_producer(
+    endpoint: Endpoint,
+    events: Vec<RouterEvent>,
+    feed: PathBuf,
+    cut: watch::Receiver<Option<serde_json::Value>>,
+) -> Result<()> {
+    let engine =
+        EventPublisher::for_endpoint_id(endpoint.drt(), &endpoint.id(), KV_STATE_EVENT_TOPIC_V2)
+            .await?;
+    let temporary = feed.with_extension("tmp");
+    loop {
+        engine.publish(&events).await?;
+        let list = cut.borrow().clone();
+        if let Some(list) = list {
+            std::fs::write(&temporary, list.to_string())?;
+            std::fs::rename(&temporary, &feed)?;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+async fn router_hints_follow_the_residency_feed_of_a_guard() -> Result<()> {
+    let mut policy = tempfile::NamedTempFile::new()?;
+    let (endpoint, config) = serving_endpoint(&mut policy).await?;
+    let (_workers_tx, workers) = watch::channel(one_worker()?);
+    let prompt: Vec<u32> = (1000..1257).collect();
+    let directory = tempfile::tempdir()?;
+    let feed = directory.path().join("feed.json");
+    let cut = |incarnation: &str, ids: &[u64]| {
+        Some(serde_json::json!({
+            "guard_endpoint": GUARD,
+            "guard_incarnation": incarnation,
+            "complete_native_ids": ids,
+        }))
+    };
+
+    // The producer starts before the Guard has written a feed.
+    let producer = tokio::spawn(run_guard_producer(
+        endpoint.component().endpoint("guard"),
+        serde_json::from_value(serde_json::json!({
+            "copy_feed": &feed,
+            "kv_state_endpoint": endpoint.id().to_string(),
+            "owner_id": owner_id(4).to_string(),
+            "block_size": BLOCK_SIZE,
+        }))?,
+    ));
+    let (guard, cuts) = watch::channel(None);
+    let events = engine_stores(owner_id(5), &prompt)?;
+    let writer = tokio::spawn(feed_producer(endpoint.clone(), events, feed, cuts));
+    let router = start_router(&endpoint, workers, config).await?;
+    wait_for_fetch(&router, &prompt, &[]).await?;
+
+    guard.send(cut("1", &NATIVE_IDS))?;
+    wait_for_fetch(&router, &prompt, &NATIVE_IDS).await?;
+    let [first, _, third, fourth] = NATIVE_IDS;
+    guard.send(cut("1", &[first, third, fourth]))?;
+    wait_for_fetch(&router, &prompt, &NATIVE_IDS[..1]).await?;
+
+    // The blocks of the previous incarnation go, although nothing lists them as removed.
+    guard.send(cut("1", &NATIVE_IDS))?;
+    wait_for_fetch(&router, &prompt, &NATIVE_IDS).await?;
+    guard.send(cut("2", &NATIVE_IDS[..2]))?;
+    wait_for_fetch(&router, &prompt, &NATIVE_IDS[..2]).await?;
+
+    // A Guard that stops writing loses its hints until it writes again.
+    guard.send(None)?;
+    wait_for_fetch(&router, &prompt, &[]).await?;
+    guard.send(cut("2", &NATIVE_IDS[..2]))?;
+    wait_for_fetch(&router, &prompt, &NATIVE_IDS[..2]).await?;
+
+    writer.abort();
+    endpoint.drt().shutdown();
+    tokio::time::timeout(Duration::from_secs(10), producer).await??
 }
