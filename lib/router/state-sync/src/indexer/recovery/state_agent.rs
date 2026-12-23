@@ -42,7 +42,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::membership::kv_state_agent::{
     KV_STATE_ATTACHMENT_TOPIC_V2, KV_STATE_EVENT_TOPIC_V2, KV_STATE_SOURCE_TOPIC_V2,
-    KvStateAttachmentAdvertisement, KvStateSourceAdvertisement, attachment_record_id,
+    KvStateAttachmentAdvertisement, KvStateIngressProtocol, KvStateSourceAdvertisement,
+    attachment_record_id,
 };
 use crate::{
     direct_zmq_fan_in::{
@@ -98,6 +99,8 @@ struct OwnerIngest {
     tail: Option<OwnerRecoveryTail>,
     /// Unbound from its owner; late batches are dropped.
     retired: bool,
+    /// A standalone owner publishes only changes, so only a new snapshot restores a missed event.
+    snapshot_on_gap: bool,
 }
 
 type SharedIngest = Arc<Mutex<OwnerIngest>>;
@@ -173,6 +176,19 @@ struct RecoveryRetryFence {
     attachment: Option<KvStateAttachmentAdvertisement>,
     revision: OwnerRevision,
     activation_expected: bool,
+}
+
+impl RecoveryRetryFence {
+    /// Whether a finished recovery left `state` short of the readiness it was meant to reach.
+    /// While `recovering`, hint readiness is not decided yet.
+    fn missed_readiness(&self, state: &OwnerRuntime, recovering: bool) -> bool {
+        // A standalone owner that published during recovery can report a cursor ahead of the
+        // events received here. No attachment or worker change will plan it again.
+        let standalone =
+            self.source.ingress_protocol == KvStateIngressProtocol::StandaloneResidencyV1;
+        (self.activation_expected && !state.ready)
+            || (standalone && !recovering && !state.hint_ready)
+    }
 }
 
 struct RetryTimer {
@@ -932,13 +948,14 @@ async fn run_state_agent_router(
                     .get(&owner)
                     .filter(|state| state.publisher_id == Some(publisher_id))
                 {
-                    Some(state) => {
-                        (retry_fence.activation_expected && !state.ready)
-                            || match &state.ingest {
-                                Some(ingest) => ingest.lock().await.recovery_required,
-                                None => true,
-                            }
-                    }
+                    Some(state) => match &state.ingest {
+                        Some(ingest) => {
+                            let ingest = ingest.lock().await;
+                            ingest.recovery_required
+                                || retry_fence.missed_readiness(state, ingest.tail.is_some())
+                        }
+                        None => true,
+                    },
                     None => false,
                 };
                 if retry {
@@ -1717,6 +1734,8 @@ async fn schedule_state_sources(
                         rank: RankState::default(),
                     }),
                     retired: false,
+                    snapshot_on_gap: source.ingress_protocol
+                        == KvStateIngressProtocol::StandaloneResidencyV1,
                 }));
                 bindings.insert(source.publisher_id, ingest.clone());
                 (ingest, 0, attachment_changed)
@@ -2314,6 +2333,16 @@ async fn apply_events_for_owner(
         if let Some(expected) = state.recovered_cursor.checked_add(1)
             && event_id > expected
         {
+            if state.snapshot_on_gap {
+                tracing::warn!(
+                    publisher_id,
+                    expected,
+                    actual = event_id,
+                    "KV state-agent event gap; a new snapshot is required"
+                );
+                state.recovery_required = true;
+                break;
+            }
             tracing::warn!(
                 publisher_id,
                 expected,
@@ -2495,6 +2524,7 @@ mod tests {
         let endpoint = source.kv_state_endpoint.clone();
         for protocol in [
             KvStateIngressProtocol::VllmResidencyV1,
+            KvStateIngressProtocol::StandaloneResidencyV1,
             KvStateIngressProtocol::SglangHiCacheV1,
             KvStateIngressProtocol::FrameworkV1,
         ] {
@@ -2543,6 +2573,7 @@ mod tests {
             recovery_required: false,
             tail: None,
             retired: false,
+            snapshot_on_gap: false,
         }))
     }
 
@@ -2642,6 +2673,26 @@ mod tests {
             &attachments,
             revision,
         ));
+    }
+
+    #[test]
+    fn only_a_standalone_owner_retries_until_its_hints_are_ready() {
+        let mut state = ready_runtime(WorkerWithDpRank::new(17, 3));
+        state.ready = false;
+        let mut fence = RecoveryRetryFence {
+            source: source_advertisement(owner(4)),
+            attachment: None,
+            revision: OwnerRevision::default(),
+            activation_expected: false,
+        };
+        assert!(!fence.missed_readiness(&state, false));
+
+        fence.source.ingress_protocol = KvStateIngressProtocol::StandaloneResidencyV1;
+        assert!(fence.missed_readiness(&state, false));
+        // The first step of a recovery leaves hints for the last step to decide.
+        assert!(!fence.missed_readiness(&state, true));
+        state.hint_ready = true;
+        assert!(!fence.missed_readiness(&state, false));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2788,6 +2839,81 @@ mod tests {
             ),
             KvStateProjectionResolution::Ready { worker: ready, .. } if ready == worker
         ));
+    }
+
+    #[tokio::test]
+    async fn standalone_owner_is_not_hint_ready_after_its_tail_dropped_events() {
+        let owner = owner(4);
+        let mut source = source_advertisement(owner);
+        source.ingress_protocol = KvStateIngressProtocol::StandaloneResidencyV1;
+        let identity = KvStateAgentIdentity {
+            cache_owner_id: owner,
+            publisher_id: source.publisher_id,
+            protocol_version: source.protocol_version,
+        };
+        let plan = OwnerRecoveryPlan {
+            owner,
+            source,
+            attachment: None,
+            expected: identity,
+            recognized_worker: None,
+            previous_publisher_id: None,
+            previous_cursor: 0,
+            recovery_required: false,
+            revision: OwnerRevision::default(),
+            schedule_generation: 1,
+        };
+        let store = |event_id| {
+            RouterEvent::with_cache_owner(
+                0,
+                KvCacheEvent {
+                    event_id,
+                    data: KvCacheEventData::Stored(KvCacheStoreData {
+                        parent_hash: None,
+                        start_position: None,
+                        blocks: vec![KvCacheStoredBlockData {
+                            block_hash: ExternalSequenceBlockHash(event_id),
+                            tokens_hash: LocalBlockHash(event_id),
+                            mm_extra_info: None,
+                        }],
+                    }),
+                    dp_rank: 0,
+                },
+                StorageTier::HostPinned,
+                owner,
+            )
+        };
+        // One event more than the tail holds, so the oldest one is dropped.
+        let last = 1025;
+        let mut rank = RankState::default();
+        for event_id in 1..=last {
+            rank.buffer_recovery_tail(store(event_id));
+        }
+        let ingest = bound_ingest(owner, 41, None, None);
+        ingest.lock().await.snapshot_on_gap = true;
+        ingest.lock().await.tail = Some(OwnerRecoveryTail {
+            attachment_generation: None,
+            schedule_generation: 1,
+            rank,
+        });
+
+        // A successful replay up to `last` would make the owner hint-ready.
+        let replayed = apply_recovery_tail(&Indexer::None, &plan, 0, &ingest, true).await;
+
+        assert!(
+            replayed.is_err(),
+            "replayed up to {replayed:?} without event 1"
+        );
+        assert!(ingest.lock().await.recovery_required);
+
+        // An engine owner keeps applying past a gap.
+        let ingest = bound_ingest(owner, 41, None, None);
+        let mut ingest = ingest.lock().await;
+        apply_events_for_owner(&Indexer::None, vec![store(2)], &mut ingest).await;
+        assert_eq!(
+            (ingest.recovered_cursor, ingest.recovery_required),
+            (2, false)
+        );
     }
 
     #[tokio::test]
