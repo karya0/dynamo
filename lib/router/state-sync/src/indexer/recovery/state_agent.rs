@@ -2437,7 +2437,7 @@ mod tests {
     use crate::membership::{
         KvEventSource, KvSourceMembershipView, KvStateEndpointResolution,
         kv_state_agent::{
-            KvStateIngressProtocol, KvStateProjectionResolution, KvStateUnknownReason, RouterHintAdvertisement,
+            KvStateIngressProtocol, KvStateProjectionResolution, KvStateUnknownReason,
             resolve_kv_state_projection,
         },
     };
@@ -2826,14 +2826,6 @@ mod tests {
         let owner = owner(4);
         let mut source = source_advertisement(owner);
         source.ingress_protocol = KvStateIngressProtocol::StandaloneResidencyV1;
-        source.router_hint_source = RouterHintAdvertisement::new(
-            Some(RouterHintSourceMetadata {
-                source_control_endpoint: "tcp://guard:9000".to_string(),
-                worker_type: "aggregated".to_string(),
-                topology_domains: Default::default(),
-            }),
-            true,
-        );
         let identity = KvStateAgentIdentity {
             cache_owner_id: owner,
             publisher_id: source.publisher_id,
@@ -2843,7 +2835,7 @@ mod tests {
             owner,
             source,
             attachment: None,
-            expected: identity.clone(),
+            expected: identity,
             recognized_worker: None,
             previous_publisher_id: None,
             previous_cursor: 0,
@@ -2880,24 +2872,11 @@ mod tests {
             schedule_generation: 1,
             rank,
         });
-        let status = KvStateAgentStatus {
-            identity,
-            attachment: None,
-            cache_owner_ready: true,
-            outbound_cursor: last,
-        };
-        let mut runtime = HashMap::from([(owner, ready_runtime(WorkerWithDpRank::new(17, 3)))]);
-        let (_membership_tx, membership) = watch::channel(membership_view(&[]));
 
-        // As `finish_owner_recovery` does with the last status of a recovery.
-        if let Ok(cursor) = apply_recovery_tail(&Indexer::None, &plan, 0, &ingest, true).await {
-            finish_owner_readiness(&plan, status, cursor, &membership, &mut runtime);
-        }
+        // A successful replay up to `last` would make the owner hint-ready.
+        let replayed = apply_recovery_tail(&Indexer::None, &plan, 0, &ingest, true).await;
 
-        assert!(
-            !runtime[&owner].hint_ready,
-            "the owner is hint-ready although event 1 was never applied"
-        );
+        assert!(replayed.is_err(), "replayed up to {replayed:?} without event 1");
         assert!(ingest.lock().await.recovery_required);
     }
 
