@@ -177,7 +177,7 @@ Dynamo does not fill the Guard. Whatever sends it blocks (KVCR `kv.prefetch` or 
 
 Before you start:
 
-- Upgrade every router first. An older router ignores the Guard, and briefly drops its other cache owners each time a Guard starts or stops.
+- Upgrade every router first. An older router ignores the Guard, and briefly drops its other cache owners each time a Guard starts or stops. It does the same when a Guard's process withdraws its blocks and publishes them again, after a feed stall of over 3 seconds or a failed publish.
 - Run aggregated workers that use the [KV state agent](kvcr.md#the-kv-state-agent). The router sends hints only between workers of the same type, and the Guard counts as aggregated.
 - Set the same compatibility digest on the Guard and on every worker.
 
@@ -209,7 +209,7 @@ Before you start:
 
 Limits:
 
-- The process learns what each block contains from the workers' KV events and cannot replay them. After it restarts, a block gets hints again only once a worker stores it again.
+- The process learns what each block contains from the KV events of workers, and of other Guards' processes, and cannot replay them. After it restarts, a block gets hints again only once a worker stores it again or another Guard's process publishes it again, which needs no worker store.
 - When the feed is missing or 3 seconds old, the process withdraws all of the Guard's blocks, and publishes the full list again when the feed is fresh. Until a withdrawal reaches the router, a hint can name a block that is gone; the worker then computes it.
 - The Guard has no topology domain. A worker whose `kv_transfer_domain` is required gets no hints for it.
 

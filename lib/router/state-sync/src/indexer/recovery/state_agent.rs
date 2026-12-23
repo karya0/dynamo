@@ -99,6 +99,8 @@ struct OwnerIngest {
     tail: Option<OwnerRecoveryTail>,
     /// Unbound from its owner; late batches are dropped.
     retired: bool,
+    /// A standalone owner publishes only changes, so only a new snapshot restores a missed event.
+    snapshot_on_gap: bool,
 }
 
 type SharedIngest = Arc<Mutex<OwnerIngest>>;
@@ -178,12 +180,14 @@ struct RecoveryRetryFence {
 
 impl RecoveryRetryFence {
     /// Whether a finished recovery left `state` short of the readiness it was meant to reach.
-    fn missed_readiness(&self, state: &OwnerRuntime) -> bool {
+    /// While `recovering`, hint readiness is not decided yet.
+    fn missed_readiness(&self, state: &OwnerRuntime, recovering: bool) -> bool {
         // A standalone owner that published during recovery can report a cursor ahead of the
         // events received here. No attachment or worker change will plan it again.
         let standalone =
             self.source.ingress_protocol == KvStateIngressProtocol::StandaloneResidencyV1;
-        (self.activation_expected && !state.ready) || (standalone && !state.hint_ready)
+        (self.activation_expected && !state.ready)
+            || (standalone && !recovering && !state.hint_ready)
     }
 }
 
@@ -944,13 +948,14 @@ async fn run_state_agent_router(
                     .get(&owner)
                     .filter(|state| state.publisher_id == Some(publisher_id))
                 {
-                    Some(state) => {
-                        retry_fence.missed_readiness(state)
-                            || match &state.ingest {
-                                Some(ingest) => ingest.lock().await.recovery_required,
-                                None => true,
-                            }
-                    }
+                    Some(state) => match &state.ingest {
+                        Some(ingest) => {
+                            let ingest = ingest.lock().await;
+                            ingest.recovery_required
+                                || retry_fence.missed_readiness(state, ingest.tail.is_some())
+                        }
+                        None => true,
+                    },
                     None => false,
                 };
                 if retry {
@@ -1729,6 +1734,8 @@ async fn schedule_state_sources(
                         rank: RankState::default(),
                     }),
                     retired: false,
+                    snapshot_on_gap: source.ingress_protocol
+                        == KvStateIngressProtocol::StandaloneResidencyV1,
                 }));
                 bindings.insert(source.publisher_id, ingest.clone());
                 (ingest, 0, attachment_changed)
@@ -2326,6 +2333,16 @@ async fn apply_events_for_owner(
         if let Some(expected) = state.recovered_cursor.checked_add(1)
             && event_id > expected
         {
+            if state.snapshot_on_gap {
+                tracing::warn!(
+                    publisher_id,
+                    expected,
+                    actual = event_id,
+                    "KV state-agent event gap; a new snapshot is required"
+                );
+                state.recovery_required = true;
+                break;
+            }
             tracing::warn!(
                 publisher_id,
                 expected,
@@ -2556,6 +2573,7 @@ mod tests {
             recovery_required: false,
             tail: None,
             retired: false,
+            snapshot_on_gap: false,
         }))
     }
 
@@ -2667,12 +2685,14 @@ mod tests {
             revision: OwnerRevision::default(),
             activation_expected: false,
         };
-        assert!(!fence.missed_readiness(&state));
+        assert!(!fence.missed_readiness(&state, false));
 
         fence.source.ingress_protocol = KvStateIngressProtocol::StandaloneResidencyV1;
-        assert!(fence.missed_readiness(&state));
+        assert!(fence.missed_readiness(&state, false));
+        // The first step of a recovery leaves hints for the last step to decide.
+        assert!(!fence.missed_readiness(&state, true));
         state.hint_ready = true;
-        assert!(!fence.missed_readiness(&state));
+        assert!(!fence.missed_readiness(&state, false));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2867,6 +2887,7 @@ mod tests {
             ));
         }
         let ingest = bound_ingest(owner, 41, None, None);
+        ingest.lock().await.snapshot_on_gap = true;
         ingest.lock().await.tail = Some(OwnerRecoveryTail {
             attachment_generation: None,
             schedule_generation: 1,

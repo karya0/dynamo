@@ -7,6 +7,7 @@
 //! can serve. Its modification time is the Guard's heartbeat.
 
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -24,7 +25,11 @@ use dynamo_state_sync::membership::kv_state_agent::{
     KV_STATE_EVENT_TOPIC_V2, RouterHintAdvertisement,
 };
 use serde::Deserialize;
-use tokio::{fs::File, io::AsyncReadExt, time::MissedTickBehavior};
+use tokio::{
+    fs::File,
+    io::AsyncReadExt,
+    time::{Instant, MissedTickBehavior},
+};
 
 use crate::{KvStateAgentSlotConfig, guard_join::GuardJoin, state_agent::StandaloneCacheOwner};
 
@@ -35,7 +40,7 @@ const MAX_CUT_AGE: Duration = Duration::from_secs(3);
 
 /// A state source has a rank, but no engine rank backs a Guard. Any value works, as long as the
 /// source and its events agree.
-const RANK: u32 = 0;
+pub(crate) const RANK: u32 = 0;
 
 /// Configuration of [`run_guard_producer`].
 #[derive(Deserialize)]
@@ -57,18 +62,35 @@ struct CopyCut {
     guard_endpoint: String,
     guard_incarnation: String,
     complete_native_ids: Vec<BlockHash>,
+    /// When the Guard's heartbeat for this list runs out.
+    #[serde(skip, default = "Instant::now")]
+    expires: Instant,
 }
 
 async fn read_cut(path: &Path) -> Result<CopyCut> {
     let mut file = File::open(path).await?;
     let modified = file.metadata().await?.modified()?;
-    ensure!(
-        modified.elapsed().is_ok_and(|age| age < MAX_CUT_AGE),
-        "the file is stale"
-    );
+    let age = modified.elapsed().ok().filter(|age| *age < MAX_CUT_AGE);
+    let expires = Instant::now() + (MAX_CUT_AGE - age.context("the file is stale")?);
     let mut data = Vec::new();
     file.read_to_end(&mut data).await?;
-    Ok(serde_json::from_slice(&data)?)
+    Ok(CopyCut {
+        expires,
+        ..serde_json::from_slice(&data)?
+    })
+}
+
+/// Publish `events` in order, none of them once their list has expired.
+async fn publish_until<F: Future<Output = Result<()>>>(
+    expires: Instant,
+    events: Vec<RouterEvent>,
+    mut publish: impl FnMut(RouterEvent) -> F,
+) -> Result<()> {
+    for event in events {
+        ensure!(Instant::now() < expires, "the file became stale");
+        publish(event).await?;
+    }
+    Ok(())
 }
 
 /// Publish the blocks of the Guard's feed until the runtime shuts down.
@@ -76,6 +98,8 @@ async fn read_cut(path: &Path) -> Result<CopyCut> {
 /// `endpoint` hosts the Guard's state source. The blocks are withdrawn while the feed is missing
 /// or stale, and on return.
 pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig) -> Result<()> {
+    // Holds runtime teardown until the blocks are withdrawn.
+    let _withdrawal = endpoint.drt().register_graceful_task();
     let shutdown = endpoint.drt().runtime().shutdown_started_token();
     let mut producer = GuardProducer::new(endpoint, config)?;
     let result = tokio::select! {
@@ -112,7 +136,7 @@ impl GuardProducer {
             copy_feed: config.copy_feed,
             owner_id,
             block_size: config.block_size,
-            join: GuardJoin::new(owner_id, RANK),
+            join: GuardJoin::new(owner_id),
             published: None,
         })
     }
@@ -161,6 +185,10 @@ impl GuardProducer {
     /// Bring the published cache owner to the feed's current list.
     async fn publish_feed(&mut self) -> Result<()> {
         let cut = read_cut(&self.copy_feed).await?;
+        self.publish_cut(cut).await
+    }
+
+    async fn publish_cut(&mut self, cut: CopyCut) -> Result<()> {
         let guard = (cut.guard_endpoint, cut.guard_incarnation);
         if matches!(&self.published, Some((_, current)) if *current != guard) {
             self.withdraw().await?;
@@ -188,9 +216,7 @@ impl GuardProducer {
         }
         if let Some((owner, _)) = &self.published {
             let (count, started) = (events.len(), std::time::Instant::now());
-            for event in events {
-                owner.publish(event).await?;
-            }
+            publish_until(cut.expires, events, |event| owner.publish(event)).await?;
             if count > 100 {
                 eprintln!("LARGE published {count} events in {:?}", started.elapsed());
             }
@@ -213,6 +239,12 @@ impl GuardProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dynamo_kv_events::{
+        event::{KvCacheEvent, KvCacheEventData, KvCacheStoreData, KvCacheStoredBlockData},
+        residency::StorageTier,
+    };
+    use dynamo_kv_hashing::LocalBlockHash;
+    use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
     use std::time::SystemTime;
 
     #[tokio::test]
@@ -237,5 +269,76 @@ mod tests {
             .set_modified(SystemTime::now() - MAX_CUT_AGE)?;
         assert!(read_cut(&path).await.is_err());
         Ok(())
+    }
+
+    /// A Stored event of block `id` from the cache owner `owner`.
+    fn store(owner: CacheOwnerId, id: u64) -> RouterEvent {
+        let event = KvCacheEvent {
+            event_id: 0,
+            data: KvCacheEventData::Stored(KvCacheStoreData {
+                parent_hash: None,
+                start_position: Some(0),
+                blocks: vec![KvCacheStoredBlockData {
+                    block_hash: BlockHash(id),
+                    tokens_hash: LocalBlockHash(id),
+                    mm_extra_info: None,
+                }],
+            }),
+            dp_rank: RANK,
+        };
+        RouterEvent::with_cache_owner(0, event, StorageTier::HostPinned, owner)
+    }
+
+    fn owner(slot: u8) -> String {
+        format!("{0:032x}:{0:032x}/{0:016x}/{slot:032x}", 1)
+    }
+
+    #[tokio::test]
+    async fn publishes_nothing_of_a_list_that_expired_during_owner_startup() -> Result<()> {
+        let drt =
+            DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
+                .await?;
+        let endpoint = drt.namespace("guard")?.component("guard")?.endpoint("guard");
+        let mut producer = GuardProducer::new(
+            endpoint,
+            GuardProducerConfig {
+                copy_feed: PathBuf::new(),
+                kv_state_endpoint: "guard/worker/generate".to_string(),
+                owner_id: owner(2),
+                block_size: 4,
+            },
+        )?;
+        producer.join.observe(&store(owner(1).parse()?, 1));
+
+        // Fresh when it was read, expired by the time its owner has started.
+        let cut = CopyCut {
+            guard_endpoint: "tcp://guard:9000".to_string(),
+            guard_incarnation: "1".to_string(),
+            complete_native_ids: vec![BlockHash(1)],
+            expires: Instant::now(),
+        };
+        let error = producer.publish_cut(cut).await.unwrap_err();
+        assert_eq!(error.to_string(), "the file became stale");
+        assert!(producer.published.is_some());
+        producer.withdraw().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stops_publishing_when_the_list_expires_partway() {
+        let events = vec![
+            store(owner(2).parse().unwrap(), 1),
+            store(owner(2).parse().unwrap(), 2),
+        ];
+        let mut sent = 0;
+        let result = publish_until(Instant::now() + MAX_CUT_AGE, events, |_| {
+            sent += 1;
+            async {
+                tokio::time::advance(MAX_CUT_AGE).await;
+                Ok(())
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(sent, 1);
     }
 }

@@ -1377,12 +1377,6 @@ impl StandaloneCacheOwner {
     ///
     /// A failure is final: every later call fails, and the caller must shut the owner down.
     pub(crate) async fn publish(&self, event: RouterEvent) -> Result<()> {
-        if event.state_source != Some(self.0.identity.cache_owner_id)
-            || event.event.dp_rank != self.0.slot_dp_rank
-            || event.resolved_residency_domain() != Ok(ResidencyDomain::CacheOwner)
-        {
-            anyhow::bail!("event does not belong to this standalone cache owner");
-        }
         let (response, received) = oneshot::channel();
         self.0
             .control_tx

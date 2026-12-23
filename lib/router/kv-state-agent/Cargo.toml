@@ -39,3 +39,5 @@ tracing = { workspace = true }
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 rmp-serde = { workspace = true }
 tempfile = { workspace = true }
+# Paused time in the Guard producer's tests.
+tokio = { workspace = true, features = ["test-util"] }

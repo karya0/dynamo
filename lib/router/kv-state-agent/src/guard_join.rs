@@ -18,6 +18,8 @@ use dynamo_kv_events::{
 use dynamo_kv_hashing::ExternalSequenceBlockHash as BlockHash;
 use dynamo_router_protocol::identity::CacheOwnerId;
 
+use crate::guard_producer::RANK;
+
 /// Rows a metadata generation holds before new blocks start the next one.
 const GENERATION_ROWS: usize = 32_768;
 
@@ -39,7 +41,6 @@ type Generation = HashMap<BlockHash, Option<Descriptor>>;
 /// however many there are and however long ago it ran.
 pub(crate) struct GuardJoin {
     owner: CacheOwnerId,
-    rank: u32,
     current: Generation,
     previous: Generation,
     /// The blocks the Guard listed last.
@@ -48,11 +49,10 @@ pub(crate) struct GuardJoin {
 }
 
 impl GuardJoin {
-    /// `owner` and `rank` identify the Guard's standalone cache owner.
-    pub(crate) fn new(owner: CacheOwnerId, rank: u32) -> Self {
+    /// `owner` is the Guard's standalone cache owner.
+    pub(crate) fn new(owner: CacheOwnerId) -> Self {
         Self {
             owner,
-            rank,
             current: Generation::new(),
             previous: Generation::new(),
             held: Vec::new(),
@@ -189,7 +189,7 @@ impl GuardJoin {
         let event = KvCacheEvent {
             event_id: 0,
             data,
-            dp_rank: self.rank,
+            dp_rank: RANK,
         };
         let mut event =
             RouterEvent::with_cache_owner(0, event, StorageTier::HostPinned, self.owner);
@@ -211,7 +211,7 @@ mod tests {
     }
 
     fn join() -> GuardJoin {
-        GuardJoin::new(owner(1, 2), 0)
+        GuardJoin::new(owner(1, 2))
     }
 
     /// `source` stores the blocks `ids` as one chain.
