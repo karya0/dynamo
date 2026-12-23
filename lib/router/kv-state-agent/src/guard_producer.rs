@@ -187,8 +187,12 @@ impl GuardProducer {
             self.published = Some((owner, guard));
         }
         if let Some((owner, _)) = &self.published {
+            let (count, started) = (events.len(), std::time::Instant::now());
             for event in events {
                 owner.publish(event).await?;
+            }
+            if count > 100 {
+                eprintln!("LARGE published {count} events in {:?}", started.elapsed());
             }
         }
         Ok(())

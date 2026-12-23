@@ -288,3 +288,125 @@ async fn router_hints_follow_the_residency_feed_of_a_guard() -> Result<()> {
     endpoint.drt().shutdown();
     tokio::time::timeout(Duration::from_secs(10), producer).await??
 }
+
+// TEMPORARY: a 16,384-block feed with the router already running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn router_hints_every_block_of_a_full_guard() -> Result<()> {
+    dynamo_runtime::logging::init();
+    const BLOCKS: usize = 16_384;
+    let mut policy = tempfile::NamedTempFile::new()?;
+    let (endpoint, config) = serving_endpoint(&mut policy).await?;
+    let (_workers_tx, workers) = watch::channel(one_worker()?);
+    let prompt: Vec<u32> = (1000..1000 + (BLOCKS as u32) * BLOCK_SIZE + 1).collect();
+    let ids: Vec<u64> = (101..101 + BLOCKS as u64).collect();
+    let directory = tempfile::tempdir()?;
+    let feed = directory.path().join("feed.json");
+
+    let mut normalizer = ZmqEventNormalizer::new(BLOCK_SIZE);
+    normalizer.translate_native_block_ids();
+    let worker = WorkerWithDpRank::new(WORKER_ID, 0);
+    let mut events = Vec::new();
+    for (index, hash) in ids.iter().copied().enumerate() {
+        let start = index * BLOCK_SIZE as usize;
+        let raw: RawKvEvent = serde_json::from_value(serde_json::json!({
+            "type": "BlockStored", "block_hashes": [hash],
+            "parent_block_hash": index.checked_sub(1).map(|parent| ids[parent]),
+            "token_ids": &prompt[start..start + BLOCK_SIZE as usize],
+            "block_size": BLOCK_SIZE, "medium": "CPU", "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention", "ownership": "kvcr",
+        }))?;
+        let raw = normalizer
+            .preprocess_residency_with_reason(raw, worker)
+            .map_err(|reason| anyhow::anyhow!("normalizer rejected the event: {reason:?}"))?;
+        let event = normalizer
+            .normalize_preprocessed(raw, index as u64, worker)
+            .context("normalizer dropped the event")?;
+        let mut owned =
+            RouterEvent::with_cache_owner(0, event.event, StorageTier::HostPinned, owner_id(5));
+        owned.block_id_mapping = event.block_id_mapping;
+        events.push(owned);
+    }
+
+    let producer = tokio::spawn(run_guard_producer(
+        endpoint.component().endpoint("guard"),
+        serde_json::from_value(serde_json::json!({
+            "copy_feed": &feed,
+            "kv_state_endpoint": endpoint.id().to_string(),
+            "owner_id": owner_id(4).to_string(),
+            "block_size": BLOCK_SIZE,
+        }))?,
+    ));
+    let router = start_router(&endpoint, workers, config).await?;
+    let engine =
+        EventPublisher::for_endpoint_id(endpoint.drt(), &endpoint.id(), KV_STATE_EVENT_TOPIC_V2)
+            .await?;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for chunk in events.chunks(512) {
+            engine.publish(&chunk.to_vec()).await?;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let list = serde_json::json!({
+        "guard_endpoint": GUARD, "guard_incarnation": "1", "complete_native_ids": ids,
+    })
+    .to_string();
+    let temporary = feed.with_extension("tmp");
+    let writer_feed = feed.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            std::fs::write(&temporary, &list).unwrap();
+            std::fs::rename(&temporary, &writer_feed).unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let mut hinted = 0;
+    let mut reported = usize::MAX;
+    while hinted < BLOCKS && started.elapsed() < Duration::from_secs(90) {
+        let decision = router
+            .find_best_match_details_with_policy_class(
+                Some("guard-fetch"),
+                &prompt,
+                None,
+                None,
+                true,
+                false,
+                None,
+                None,
+                0.0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+            .await?;
+        let FindBestMatchOutcome::Routed { kv_hint, .. } = decision else {
+            anyhow::bail!("the test request was rejected");
+        };
+        router.free("guard-fetch").await?;
+        hinted = kv_hint.map_or(0, |hint| {
+            hint.actions[0].payload["block_hashes"]
+                .as_array()
+                .map_or(0, Vec::len)
+        });
+        if hinted != reported {
+            eprintln!("LARGE t={:?} hinted={hinted}", started.elapsed());
+            reported = hinted;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("LARGE end t={:?} hinted={hinted} of {BLOCKS}", started.elapsed());
+
+    writer.abort();
+    endpoint.drt().shutdown();
+    tokio::time::timeout(Duration::from_secs(10), producer).await???;
+    anyhow::ensure!(hinted == BLOCKS, "only {hinted} of {BLOCKS} blocks are hinted");
+    Ok(())
+}

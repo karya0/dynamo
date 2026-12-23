@@ -2437,7 +2437,7 @@ mod tests {
     use crate::membership::{
         KvEventSource, KvSourceMembershipView, KvStateEndpointResolution,
         kv_state_agent::{
-            KvStateIngressProtocol, KvStateProjectionResolution, KvStateUnknownReason,
+            KvStateIngressProtocol, KvStateProjectionResolution, KvStateUnknownReason, RouterHintAdvertisement,
             resolve_kv_state_projection,
         },
     };
@@ -2819,6 +2819,86 @@ mod tests {
             ),
             KvStateProjectionResolution::Ready { worker: ready, .. } if ready == worker
         ));
+    }
+
+    #[tokio::test]
+    async fn standalone_owner_is_not_hint_ready_after_its_tail_dropped_events() {
+        let owner = owner(4);
+        let mut source = source_advertisement(owner);
+        source.ingress_protocol = KvStateIngressProtocol::StandaloneResidencyV1;
+        source.router_hint_source = RouterHintAdvertisement::new(
+            Some(RouterHintSourceMetadata {
+                source_control_endpoint: "tcp://guard:9000".to_string(),
+                worker_type: "aggregated".to_string(),
+                topology_domains: Default::default(),
+            }),
+            true,
+        );
+        let identity = KvStateAgentIdentity {
+            cache_owner_id: owner,
+            publisher_id: source.publisher_id,
+            protocol_version: source.protocol_version,
+        };
+        let plan = OwnerRecoveryPlan {
+            owner,
+            source,
+            attachment: None,
+            expected: identity.clone(),
+            recognized_worker: None,
+            previous_publisher_id: None,
+            previous_cursor: 0,
+            recovery_required: false,
+            revision: OwnerRevision::default(),
+            schedule_generation: 1,
+        };
+        // One event more than the tail holds, so the oldest one is dropped.
+        let last = 1025;
+        let mut rank = RankState::default();
+        for event_id in 1..=last {
+            rank.buffer_recovery_tail(RouterEvent::with_cache_owner(
+                0,
+                KvCacheEvent {
+                    event_id,
+                    data: KvCacheEventData::Stored(KvCacheStoreData {
+                        parent_hash: None,
+                        start_position: None,
+                        blocks: vec![KvCacheStoredBlockData {
+                            block_hash: ExternalSequenceBlockHash(event_id),
+                            tokens_hash: LocalBlockHash(event_id),
+                            mm_extra_info: None,
+                        }],
+                    }),
+                    dp_rank: 0,
+                },
+                StorageTier::HostPinned,
+                owner,
+            ));
+        }
+        let ingest = bound_ingest(owner, 41, None, None);
+        ingest.lock().await.tail = Some(OwnerRecoveryTail {
+            attachment_generation: None,
+            schedule_generation: 1,
+            rank,
+        });
+        let status = KvStateAgentStatus {
+            identity,
+            attachment: None,
+            cache_owner_ready: true,
+            outbound_cursor: last,
+        };
+        let mut runtime = HashMap::from([(owner, ready_runtime(WorkerWithDpRank::new(17, 3)))]);
+        let (_membership_tx, membership) = watch::channel(membership_view(&[]));
+
+        // As `finish_owner_recovery` does with the last status of a recovery.
+        if let Ok(cursor) = apply_recovery_tail(&Indexer::None, &plan, 0, &ingest, true).await {
+            finish_owner_readiness(&plan, status, cursor, &membership, &mut runtime);
+        }
+
+        assert!(
+            !runtime[&owner].hint_ready,
+            "the owner is hint-ready although event 1 was never applied"
+        );
+        assert!(ingest.lock().await.recovery_required);
     }
 
     #[tokio::test]
