@@ -31,6 +31,21 @@ impl KvStateAgentHost {
         }
     }
 
+    /// Publish the blocks of a KVCR Guard until the runtime shuts down.
+    #[staticmethod]
+    fn run_guard<'py>(
+        py: Python<'py>,
+        endpoint: Endpoint,
+        config_json: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let config = serde_json::from_str(config_json).map_err(to_pyerr)?;
+        crate::future_into_py(py, async move {
+            dynamo_kv_state_agent::run_guard_producer(endpoint.inner, config)
+                .await
+                .map_err(to_pyerr)
+        })
+    }
+
     fn start<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let endpoint = self.endpoint.clone();
         let max_slots = self.max_slots;
