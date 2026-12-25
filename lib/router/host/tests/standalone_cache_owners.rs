@@ -3,7 +3,7 @@
 
 //! A router hints blocks held by a cache owner that has no engine, such as a KVCR Guard.
 
-use std::{collections::HashMap, io::Write, path::PathBuf, time::Duration};
+use std::{collections::HashMap, io::Write, time::Duration};
 
 use anyhow::{Context, Result};
 use dynamo_kv_events::{
@@ -30,8 +30,14 @@ use dynamo_router_protocol::{
     worker_type::WorkerType,
 };
 use dynamo_runtime::{
-    DistributedRuntime, Runtime, component::Endpoint, distributed::DistributedConfig,
-    traits::DistributedRuntimeProvider, transports::event_plane::EventPublisher,
+    DistributedRuntime, Runtime,
+    component::Endpoint,
+    distributed::DistributedConfig,
+    traits::DistributedRuntimeProvider,
+    transports::{
+        event_plane::EventPublisher,
+        zmq::sockets::{bind_pub_socket, send_multipart},
+    },
 };
 use dynamo_state_sync::membership::{
     KvSourceMembershipCoordinator, kv_state_agent::KV_STATE_EVENT_TOPIC_V2,
@@ -205,37 +211,36 @@ fn one_worker() -> Result<HashMap<u64, ModelRuntimeConfig>> {
     Ok(HashMap::from([(WORKER_ID, worker)]))
 }
 
-/// Rewrite the feed like a running Guard while `cut` holds a list, and store `events` over and
+/// Send the list like a running Guard while `cut` holds one, and store `events` over and
 /// over like a busy engine, because the producer cannot replay what it did not hear.
 async fn feed_producer(
     endpoint: Endpoint,
     events: Vec<RouterEvent>,
-    feed: PathBuf,
+    address: String,
     cut: watch::Receiver<Option<serde_json::Value>>,
 ) -> Result<()> {
     let engine =
         EventPublisher::for_endpoint_id(endpoint.drt(), &endpoint.id(), KV_STATE_EVENT_TOPIC_V2)
             .await?;
-    let temporary = feed.with_extension("tmp");
+    let guard = bind_pub_socket(&address).await?;
     loop {
         engine.publish(&events).await?;
         let list = cut.borrow().clone();
         if let Some(list) = list {
-            std::fs::write(&temporary, list.to_string())?;
-            std::fs::rename(&temporary, &feed)?;
+            send_multipart(&guard, vec![rmp_serde::to_vec(&list)?]).await?;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
 #[tokio::test]
-async fn router_hints_follow_the_residency_feed_of_a_guard() -> Result<()> {
+async fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
     let mut policy = tempfile::NamedTempFile::new()?;
     let (endpoint, config) = serving_endpoint(&mut policy).await?;
     let (_workers_tx, workers) = watch::channel(one_worker()?);
     let prompt: Vec<u32> = (1000..1257).collect();
-    let directory = tempfile::tempdir()?;
-    let feed = directory.path().join("feed.json");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let address = format!("tcp://127.0.0.1:{port}");
     let cut = |endpoint: &str, incarnation: &str, ids: &[u64]| {
         Some(serde_json::json!({
             "guard_endpoint": endpoint,
@@ -244,11 +249,11 @@ async fn router_hints_follow_the_residency_feed_of_a_guard() -> Result<()> {
         }))
     };
 
-    // The producer starts before the Guard has written a feed.
+    // The producer starts before the Guard is up.
     let producer = tokio::spawn(run_guard_producer(
         endpoint.component().endpoint("guard"),
         serde_json::from_value(serde_json::json!({
-            "copy_feed": &feed,
+            "address": &address,
             "kv_state_endpoint": endpoint.id().to_string(),
             "owner_id": owner_id(4).to_string(),
             "block_size": BLOCK_SIZE,
@@ -256,7 +261,7 @@ async fn router_hints_follow_the_residency_feed_of_a_guard() -> Result<()> {
     ));
     let (guard, cuts) = watch::channel(None);
     let events = engine_stores(owner_id(5), &prompt)?;
-    let writer = tokio::spawn(feed_producer(endpoint.clone(), events, feed, cuts));
+    let writer = tokio::spawn(feed_producer(endpoint.clone(), events, address, cuts));
     let router = start_router(&endpoint, workers.clone(), config.clone()).await?;
     wait_for_fetch(&router, &prompt, GUARD, &[]).await?;
 
@@ -277,7 +282,7 @@ async fn router_hints_follow_the_residency_feed_of_a_guard() -> Result<()> {
     guard.send(cut(RESTARTED_GUARD, "2", &NATIVE_IDS[..2]))?;
     wait_for_fetch(&router, &prompt, RESTARTED_GUARD, &NATIVE_IDS[..2]).await?;
 
-    // A Guard that stops writing loses its hints until it writes again.
+    // A silent Guard loses its hints until it speaks again.
     guard.send(None)?;
     wait_for_fetch(&router, &prompt, GUARD, &[]).await?;
     guard.send(cut(RESTARTED_GUARD, "2", &NATIVE_IDS[..2]))?;

@@ -1,16 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Publishes the blocks a KVCR Guard lists in its residency feed as a standalone cache owner.
+//! Publishes the blocks a KVCR Guard lists as a standalone cache owner.
 //!
-//! The feed is a file that the Guard replaces about once a second with the full list of blocks it
-//! can serve. Its modification time is the Guard's heartbeat.
+//! The Guard binds a ZMQ PUB socket and sends the full list of blocks it can serve about once a
+//! second, changed or not. Each message replaces the one before it and is the Guard's heartbeat.
 
-use std::{
-    future::Future,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{future::Future, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use dynamo_kv_events::event::RouterEvent;
@@ -18,16 +14,18 @@ use dynamo_kv_hashing::ExternalSequenceBlockHash as BlockHash;
 use dynamo_kv_indexer::host::RouterHintSourceMetadata;
 use dynamo_router_protocol::{identity::CacheOwnerId, worker_type::WorkerType};
 use dynamo_runtime::{
-    component::Endpoint, protocols::EndpointId, traits::DistributedRuntimeProvider,
-    transports::event_plane::EventSubscriber,
+    component::Endpoint,
+    protocols::EndpointId,
+    traits::DistributedRuntimeProvider,
+    transports::{event_plane::EventSubscriber, zmq::sockets::connect_sub_socket},
 };
 use dynamo_state_sync::membership::kv_state_agent::{
     KV_STATE_EVENT_TOPIC_V2, RouterHintAdvertisement,
 };
+use futures::StreamExt;
 use serde::Deserialize;
 use tokio::{
-    fs::File,
-    io::AsyncReadExt,
+    sync::watch,
     time::{Instant, MissedTickBehavior},
 };
 
@@ -35,12 +33,8 @@ use crate::{KvStateAgentSlotConfig, guard_join::GuardJoin, state_agent::Standalo
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Age at which a feed no longer describes a running Guard.
+/// Age at which a list no longer describes a running Guard.
 const MAX_CUT_AGE: Duration = Duration::from_secs(3);
-
-/// A read of the feed that takes this long has stalled. It keeps its blocking thread until the
-/// filesystem returns; the pool is capped.
-const READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A state source has a rank, but no engine rank backs a Guard. Any value works, as long as the
 /// source and its events agree.
@@ -50,8 +44,8 @@ pub(crate) const RANK: u32 = 0;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuardProducerConfig {
-    /// The Guard's residency feed file.
-    copy_feed: PathBuf,
+    /// Where the Guard publishes its list, as `tcp://host:port`.
+    address: String,
     /// The workers' endpoint, as `namespace/component/endpoint`.
     kv_state_endpoint: String,
     /// The Guard's own cache owner ID, in the same indexer domain as the workers' IDs.
@@ -60,39 +54,51 @@ pub struct GuardProducerConfig {
     block_size: u32,
 }
 
-/// One version of the feed.
-#[derive(Deserialize)]
+/// One message of the Guard: a MessagePack map in a single frame.
+#[derive(Clone, Deserialize)]
 struct CopyCut {
     guard_endpoint: String,
     guard_incarnation: String,
     complete_native_ids: Vec<BlockHash>,
     /// When the Guard's heartbeat for this list runs out.
-    #[serde(skip, default = "Instant::now")]
+    #[serde(skip, default = "next_expiry")]
     expires: Instant,
 }
 
-async fn read_cut(path: &Path) -> Result<CopyCut> {
-    let read = tokio::time::timeout(READ_TIMEOUT, read_feed(path));
-    read.await.context("the read stalled")?
+fn next_expiry() -> Instant {
+    Instant::now() + MAX_CUT_AGE
 }
 
-async fn read_feed(path: &Path) -> Result<CopyCut> {
-    let mut file = File::open(path).await?;
-    let modified = file.metadata().await?.modified()?;
-    let age = modified.elapsed().ok().filter(|age| *age < MAX_CUT_AGE);
-    let expires = Instant::now() + (MAX_CUT_AGE - age.context("the file is stale")?);
-    let mut data = Vec::new();
-    file.read_to_end(&mut data).await?;
-    Ok(CopyCut {
-        expires,
-        ..serde_json::from_slice(&data)?
-    })
+/// The newest list the Guard sent.
+type Feed = watch::Receiver<Option<CopyCut>>;
+
+fn fresh_cut(feed: &Feed) -> Result<CopyCut> {
+    let cut = feed.borrow().clone().context("nothing received yet")?;
+    ensure!(Instant::now() < cut.expires, "the Guard went silent");
+    Ok(cut)
 }
 
-/// Publish `events` in order, none of them once their list has expired, unless the feed is still
-/// fresh and still describes `guard`. Its list may have changed; the next pass publishes that.
+/// Keep the newest list that the Guard at `address` sent.
+async fn receive(address: &str, newest: watch::Sender<Option<CopyCut>>) -> Result<()> {
+    loop {
+        // Reconnect after a silence: a SUB sends nothing, so it does not notice that its peer's
+        // host is gone, and would not hear a Guard that comes back at the same address.
+        let mut socket = connect_sub_socket(address, None).await?;
+        while let Ok(Some(Ok(message))) = tokio::time::timeout(MAX_CUT_AGE, socket.next()).await {
+            match rmp_serde::from_slice(&message[0]) {
+                Ok(cut) => {
+                    newest.send_replace(Some(cut));
+                }
+                Err(error) => tracing::warn!(%error, address, "Skipping unreadable Guard list"),
+            }
+        }
+    }
+}
+
+/// Publish `events` in order, none of them once their list has expired, unless a newer list still
+/// describes `guard`. Its blocks may have changed; the next pass publishes that.
 async fn publish_until<F: Future<Output = Result<()>>>(
-    copy_feed: &Path,
+    feed: &Feed,
     guard: &(String, String),
     mut expires: Instant,
     events: Vec<RouterEvent>,
@@ -100,8 +106,7 @@ async fn publish_until<F: Future<Output = Result<()>>>(
 ) -> Result<()> {
     for event in events {
         if Instant::now() >= expires {
-            let cut = read_cut(copy_feed).await.context("the file became stale")?;
-            ensure!(Instant::now() < cut.expires, "the file became stale");
+            let cut = fresh_cut(feed)?;
             ensure!(
                 cut.guard_endpoint == guard.0 && cut.guard_incarnation == guard.1,
                 "the Guard changed"
@@ -113,19 +118,23 @@ async fn publish_until<F: Future<Output = Result<()>>>(
     Ok(())
 }
 
-/// Publish the blocks of the Guard's feed until the runtime shuts down.
+/// Publish the Guard's blocks until the runtime shuts down.
 ///
-/// `endpoint` hosts the Guard's state source. The blocks are withdrawn while the feed is missing
-/// or stale, and on return.
+/// `endpoint` hosts the Guard's state source. The blocks are withdrawn while the Guard is silent,
+/// and on return.
 pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig) -> Result<()> {
     // Holds runtime teardown until the blocks are withdrawn.
     let _withdrawal = endpoint.drt().register_graceful_task();
     let shutdown = endpoint.drt().runtime().shutdown_started_token();
+    let address = config.address.clone();
     let mut producer = GuardProducer::new(endpoint, config)?;
+    let (newest, feed) = watch::channel(None);
+    // Receiving goes on while a long list is published, so that the list can be renewed.
     let result = tokio::select! {
         biased;
         _ = shutdown.cancelled() => Ok(()),
-        result = producer.run() => result,
+        result = receive(&address, newest) => result,
+        result = producer.run(&feed) => result,
     };
     result.and(producer.withdraw().await)
 }
@@ -133,7 +142,6 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
 struct GuardProducer {
     endpoint: Endpoint,
     kv_state_endpoint: EndpointId,
-    copy_feed: PathBuf,
     owner_id: CacheOwnerId,
     block_size: u32,
     join: GuardJoin,
@@ -153,7 +161,6 @@ impl GuardProducer {
         Ok(Self {
             endpoint,
             kv_state_endpoint,
-            copy_feed: config.copy_feed,
             owner_id,
             block_size: config.block_size,
             join: GuardJoin::new(owner_id),
@@ -161,7 +168,7 @@ impl GuardProducer {
         })
     }
 
-    async fn run(&mut self) -> Result<()> {
+    async fn run(&mut self, feed: &Feed) -> Result<()> {
         let mut worker_events = EventSubscriber::for_endpoint_id(
             self.endpoint.drt(),
             &self.kv_state_endpoint,
@@ -185,13 +192,12 @@ impl GuardProducer {
                     }
                 }
                 _ = poll.tick() => {
-                    let result = self.publish_feed().await;
+                    let result = self.publish_feed(feed).await;
                     if let Err(error) = &result {
                         if !failing {
                             tracing::warn!(
                                 error = %format!("{error:#}"),
-                                feed = %self.copy_feed.display(),
-                                "Not publishing KVCR Guard blocks until its feed can be published"
+                                "Not publishing KVCR Guard blocks until its list can be published"
                             );
                         }
                         self.withdraw().await?;
@@ -202,13 +208,9 @@ impl GuardProducer {
         }
     }
 
-    /// Bring the published cache owner to the feed's current list.
-    async fn publish_feed(&mut self) -> Result<()> {
-        let cut = read_cut(&self.copy_feed).await?;
-        self.publish_cut(cut).await
-    }
-
-    async fn publish_cut(&mut self, cut: CopyCut) -> Result<()> {
+    /// Bring the published cache owner to the Guard's newest list.
+    async fn publish_feed(&mut self, feed: &Feed) -> Result<()> {
+        let cut = fresh_cut(feed)?;
         let guard = (cut.guard_endpoint, cut.guard_incarnation);
         if matches!(&self.published, Some((_, current)) if *current != guard) {
             self.withdraw().await?;
@@ -236,7 +238,7 @@ impl GuardProducer {
         }
         if let Some((owner, guard)) = &self.published {
             let publish = |event| owner.publish(event);
-            publish_until(&self.copy_feed, guard, cut.expires, events, publish).await?;
+            publish_until(feed, guard, cut.expires, events, publish).await?;
         }
         Ok(())
     }
@@ -262,37 +264,18 @@ mod tests {
     };
     use dynamo_kv_hashing::LocalBlockHash;
     use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
-    use std::time::SystemTime;
 
-    #[tokio::test]
-    async fn reads_only_a_fresh_feed() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("feed.json");
-        assert!(read_cut(&path).await.is_err());
+    /// `msgspec.msgpack.encode` of a list with the largest and the smallest ID.
+    const MSGSPEC_LIST: &[u8] = b"\x83\xaeguard_endpoint\xb0tcp://guard:9000\
+        \xb1guard_incarnation\xa11\xb3complete_native_ids\
+        \x92\xcf\xff\xff\xff\xff\xff\xff\xff\xff\x00";
 
-        std::fs::write(
-            &path,
-            r#"{"guard_endpoint": "tcp://guard:9000", "guard_incarnation": "1",
-                "complete_native_ids": [18446744073709551615, 1]}"#,
-        )?;
-        let cut = read_cut(&path).await?;
+    #[test]
+    fn reads_a_list_that_msgspec_encoded() -> Result<()> {
+        let cut: CopyCut = rmp_serde::from_slice(MSGSPEC_LIST)?;
         assert_eq!(cut.guard_endpoint, "tcp://guard:9000");
         assert_eq!(cut.guard_incarnation, "1");
-        assert_eq!(cut.complete_native_ids, [BlockHash(u64::MAX), BlockHash(1)]);
-
-        let set_age = |age| {
-            std::fs::File::options()
-                .write(true)
-                .open(&path)?
-                .set_modified(SystemTime::now() - age)
-        };
-        // A list expires when its file, not its read, is MAX_CUT_AGE old.
-        set_age(Duration::from_secs(2))?;
-        let cut = read_cut(&path).await?;
-        assert!(cut.expires <= Instant::now() + Duration::from_secs(1));
-
-        set_age(MAX_CUT_AGE)?;
-        assert!(read_cut(&path).await.is_err());
+        assert_eq!(cut.complete_native_ids, [BlockHash(u64::MAX), BlockHash(0)]);
         Ok(())
     }
 
@@ -330,7 +313,7 @@ mod tests {
         let mut producer = GuardProducer::new(
             endpoint,
             GuardProducerConfig {
-                copy_feed: PathBuf::new(),
+                address: String::new(),
                 kv_state_endpoint: "guard/worker/generate".to_string(),
                 owner_id: owner(2),
                 block_size: 4,
@@ -338,49 +321,28 @@ mod tests {
         )?;
         producer.join.observe(&store(owner(1).parse()?, 1));
 
-        // Fresh when it was read, expired by the time its owner has started.
-        let cut = CopyCut {
-            guard_endpoint: "tcp://guard:9000".to_string(),
-            guard_incarnation: "1".to_string(),
-            complete_native_ids: vec![BlockHash(1)],
-            expires: Instant::now(),
-        };
-        let error = producer.publish_cut(cut).await.unwrap_err();
-        assert_eq!(error.to_string(), "the file became stale");
+        // Fresh when it is read, expired by the time its owner has started.
+        let mut cut = list("1", &[1]);
+        cut.expires = Instant::now() + Duration::from_millis(1);
+        let (_newest, feed) = watch::channel(Some(cut));
+        let error = producer.publish_feed(&feed).await.unwrap_err();
+        assert_eq!(error.to_string(), "the Guard went silent");
         assert!(producer.published.is_some());
         producer.withdraw().await
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn gives_up_on_a_stalled_read() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("feed.json");
-        // Opening a FIFO with no writer blocks, as a read of a hung filesystem does.
-        let mkfifo = std::process::Command::new("mkfifo").arg(&path).status()?;
-        assert!(mkfifo.success());
-
-        // A paused clock does not advance by itself while a blocking task runs.
-        let read = tokio::time::timeout(MAX_CUT_AGE, read_cut(&path));
-        let (read, ()) = tokio::join!(read, tokio::time::advance(MAX_CUT_AGE));
-        // Release the thread before asserting: the test runtime waits for it on drop.
-        drop(std::fs::File::options().write(true).open(&path)?);
-
-        let error = read.expect("the read was not bounded").err();
-        assert_eq!(error.unwrap().to_string(), "the read stalled");
-        Ok(())
     }
 
     fn guard() -> (String, String) {
         ("tcp://guard:9000".to_string(), "1".to_string())
     }
 
-    fn write_feed(path: &Path, incarnation: &str, ids: &[u64]) {
-        let feed = serde_json::json!({
-            "guard_endpoint": guard().0, "guard_incarnation": incarnation,
-            "complete_native_ids": ids,
-        });
-        std::fs::write(path, feed.to_string()).unwrap();
+    /// A list that the Guard sends now.
+    fn list(incarnation: &str, ids: &[u64]) -> CopyCut {
+        CopyCut {
+            guard_endpoint: guard().0,
+            guard_incarnation: incarnation.to_string(),
+            complete_native_ids: ids.iter().copied().map(BlockHash).collect(),
+            expires: next_expiry(),
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -397,30 +359,28 @@ mod tests {
                 Ok(())
             }
         };
-        let expires = Instant::now() + MAX_CUT_AGE;
-        let result = publish_until(Path::new(""), &guard(), expires, events, publish).await;
+        let (_newest, feed) = watch::channel(Some(list("1", &[1, 2])));
+        let result = publish_until(&feed, &guard(), next_expiry(), events, publish).await;
         assert!(result.is_err());
         assert_eq!(sent, 1);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn long_batch_continues_while_the_feed_is_fresh() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("feed.json");
+    async fn long_batch_continues_while_the_guard_sends() -> Result<()> {
         let mut join = GuardJoin::new(owner(2).parse()?);
         let ids = [1, 2, 3, 4, 5];
         for id in ids {
             join.observe(&store(owner(1).parse()?, id));
         }
-        write_feed(&path, "1", &ids);
-        let cut = read_cut(&path).await?;
+        let (newest, feed) = watch::channel(Some(list("1", &ids)));
+        let cut = fresh_cut(&feed)?;
         let events = join.update(&cut.complete_native_ids);
 
         // The batch takes over three lifetimes, and the Guard drops block 5 meanwhile.
         let mut sent = 0;
-        publish_until(&path, &guard(), cut.expires, events, |_| {
+        publish_until(&feed, &guard(), cut.expires, events, |_| {
             sent += 1;
-            write_feed(&path, "1", &ids[..4]);
+            newest.send_replace(Some(list("1", &ids[..4])));
             async {
                 tokio::time::advance(Duration::from_secs(2)).await;
                 Ok(())
@@ -429,7 +389,7 @@ mod tests {
         .await?;
         assert_eq!(sent, 5);
 
-        let removed = join.update(&read_cut(&path).await?.complete_native_ids);
+        let removed = join.update(&fresh_cut(&feed)?.complete_native_ids);
         assert_eq!(removed.len(), 1);
         assert!(matches!(
             &removed[0].event.data,
@@ -439,31 +399,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn long_batch_stops_when_the_feed_goes_stale_or_the_guard_changes() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("feed.json");
+    async fn long_batch_stops_when_the_guard_goes_silent_or_changes() -> Result<()> {
         for (incarnation, age, expected) in [
-            ("1", MAX_CUT_AGE, "the file became stale"),
+            ("1", MAX_CUT_AGE, "the Guard went silent"),
             ("2", Duration::ZERO, "the Guard changed"),
         ] {
-            write_feed(&path, "1", &[1]);
-            let cut = read_cut(&path).await?;
+            let (newest, feed) = watch::channel(Some(list("1", &[1])));
+            let cut = fresh_cut(&feed)?;
             let events = vec![store(owner(2).parse()?, 1); 5];
-            // The feed is as before for the first renewal, and not for the second.
+            // The list is renewed once in time, and not a second time.
             let mut sent = 0;
             let publish = |_| {
                 sent += 1;
+                if sent == 2 {
+                    newest.send_replace(Some(list("1", &[1])));
+                }
                 if sent == 3 {
-                    write_feed(&path, incarnation, &[1]);
-                    let file = std::fs::File::options().write(true).open(&path).unwrap();
-                    file.set_modified(SystemTime::now() - age).unwrap();
+                    let mut last = list(incarnation, &[1]);
+                    last.expires -= age;
+                    newest.send_replace(Some(last));
                 }
                 async {
                     tokio::time::advance(Duration::from_secs(2)).await;
                     Ok(())
                 }
             };
-            let error = publish_until(&path, &guard(), cut.expires, events, publish)
+            let error = publish_until(&feed, &guard(), cut.expires, events, publish)
                 .await
                 .unwrap_err();
             assert_eq!(error.to_string(), expected);

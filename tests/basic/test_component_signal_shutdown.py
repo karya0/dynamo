@@ -9,7 +9,6 @@ import argparse
 import asyncio
 import os
 import signal
-import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
@@ -116,9 +115,7 @@ async def running_worker(request, monkeypatch) -> AsyncIterator[_Worker]:
             monkeypatch.setattr(
                 state_main,
                 "parse_args",
-                lambda: argparse.Namespace(
-                    max_slots=8, slots_per_socket=1, guard_copy_config=None
-                ),
+                lambda: argparse.Namespace(max_slots=8, slots_per_socket=1, guard=None),
             )
             runtime = _Runtime(endpoint_count=1)
             entrypoint = state_main.worker.__wrapped__
@@ -189,24 +186,3 @@ async def test_component_preserves_native_termination(running_worker: _Worker) -
     else:
         await asyncio.wait_for(running_worker.task, timeout=2)
     assert running_worker.host.shutdowns == 1
-
-
-async def test_guard_mode_stops_on_signal(monkeypatch, tmp_path) -> None:
-    config = tmp_path / "guard.json"
-    config.write_text("{}")
-    runtime = _Runtime(endpoint_count=0)
-    stopped = asyncio.Event()
-    monkeypatch.setattr(runtime, "shutdown", stopped.set)
-
-    class Host:
-        @staticmethod
-        async def run_guard(endpoint, config_json) -> None:
-            assert config_json == "{}"
-            os.kill(os.getpid(), signal.SIGTERM)
-            await stopped.wait()
-
-    monkeypatch.setattr(state_main, "KvStateAgentHost", Host)
-    monkeypatch.setattr(
-        sys, "argv", ["kv_state_agent", "--guard-copy-config", str(config)]
-    )
-    await asyncio.wait_for(state_main.worker.__wrapped__(runtime), timeout=2)

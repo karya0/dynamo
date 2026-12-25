@@ -5,10 +5,10 @@
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import signal
-from pathlib import Path
 from typing import Any
 
 import uvloop
@@ -39,14 +39,32 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--guard-copy-config",
-        type=Path,
+        "--guard-address",
         help=(
-            "JSON file that describes a KVCR Guard's residency feed. The process then "
-            "publishes the blocks of that Guard and hosts no slots."
+            "tcp://host:port where a KVCR Guard publishes its block list. The host then "
+            "publishes the Guard's blocks beside its slots."
         ),
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--guard-kv-state-endpoint",
+        help="The workers' endpoint, as namespace/component/endpoint",
+    )
+    parser.add_argument("--guard-owner-id", help="The Guard's own cache owner ID")
+    parser.add_argument(
+        "--guard-block-size", type=int, help="The workers' tokens per KV block"
+    )
+    args = parser.parse_args()
+    guard = {
+        "address": args.guard_address,
+        "kv_state_endpoint": args.guard_kv_state_endpoint,
+        "owner_id": args.guard_owner_id,
+        "block_size": args.guard_block_size,
+    }
+    given = [value is not None for value in guard.values()]
+    if any(given) and not all(given):
+        parser.error("the --guard-* options require each other")
+    args.guard = guard if all(given) else None
+    return args
 
 
 class HostDiagnostics:
@@ -62,19 +80,17 @@ class HostDiagnostics:
         yield status
 
 
-async def run_guard(runtime: DistributedRuntime, namespace: str, config: Path) -> None:
-    loop = asyncio.get_running_loop()
-    signals = (signal.SIGTERM, signal.SIGINT)
-    for sig in signals:
-        loop.add_signal_handler(sig, runtime.shutdown)
+async def run_guard(
+    runtime: DistributedRuntime, namespace: str, config: dict[str, Any]
+) -> None:
     try:
         # Returns once the runtime shuts down and the Guard's blocks are withdrawn.
         await KvStateAgentHost.run_guard(
-            runtime.endpoint(f"{namespace}.kv_state_agent.guard"), config.read_text()
+            runtime.endpoint(f"{namespace}.kv_state_agent.guard"), json.dumps(config)
         )
-    finally:
-        for sig in signals:
-            loop.remove_signal_handler(sig)
+    except Exception:
+        # The slots do not need the Guard.
+        logger.exception("Stopped publishing KVCR Guard blocks")
 
 
 @dynamo_worker()
@@ -86,9 +102,6 @@ async def worker(runtime: DistributedRuntime) -> None:
         raise ValueError("--slots-per-socket must be greater than zero")
 
     namespace = os.environ.get("DYN_NAMESPACE", "dynamo")
-    if args.guard_copy_config is not None:
-        await run_guard(runtime, namespace, args.guard_copy_config)
-        return
     host = KvStateAgentHost(
         runtime.endpoint(f"{namespace}.kv_state_agent.control"),
         args.max_slots,
@@ -98,6 +111,7 @@ async def worker(runtime: DistributedRuntime) -> None:
     health_task: asyncio.Future[Any] | None = None
     termination_task: asyncio.Future[Any] | None = None
     stop_task: asyncio.Future[Any] | None = None
+    guard_task: asyncio.Task[None] | None = None
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     installed: list[signal.Signals] = []
@@ -117,6 +131,8 @@ async def worker(runtime: DistributedRuntime) -> None:
         )
         # PyO3 exposes this as an awaitable Future, not necessarily a coroutine.
         termination_task = asyncio.ensure_future(host.wait_terminated())
+        if args.guard is not None:
+            guard_task = asyncio.create_task(run_guard(runtime, namespace, args.guard))
         logger.info("KV state-agent host started with max_slots=%d", args.max_slots)
         done, _ = await asyncio.wait(
             {health_task, termination_task, stop_task},
@@ -141,8 +157,10 @@ async def worker(runtime: DistributedRuntime) -> None:
         finally:
             for sig in installed:
                 loop.remove_signal_handler(sig)
-            if stop.is_set():
+            if stop.is_set() or guard_task is not None:
                 runtime.shutdown()
+            if guard_task is not None:
+                await guard_task
 
 
 def main() -> None:

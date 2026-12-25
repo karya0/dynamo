@@ -28,6 +28,7 @@ blake3 = { workspace = true }
 futures = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
+rmp-serde = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
@@ -37,7 +38,5 @@ tracing = { workspace = true }
 [dev-dependencies]
 # `KvStateAgentStatusCell::snapshot`, a test-only handle.
 dynamo-backend-common = { workspace = true, features = ["testing"] }
-rmp-serde = { workspace = true }
-tempfile = { workspace = true }
 # Paused time in the Guard producer's tests.
 tokio = { workspace = true, features = ["test-util"] }
