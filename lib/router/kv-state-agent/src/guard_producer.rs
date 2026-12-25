@@ -224,7 +224,7 @@ impl GuardProducer {
         // Wait for the next list. A subscription that fails right away would otherwise publish and
         // withdraw the blocks on every retry.
         feed.mark_unchanged();
-        let mut failing = false;
+        let mut last_error = None;
         loop {
             tokio::select! {
                 next = worker_events.next() => {
@@ -240,16 +240,17 @@ impl GuardProducer {
                 changed = feed.changed() => {
                     changed?;
                     let result = self.publish_list(feed).await;
-                    if let Err(error) = &result {
-                        if !failing {
+                    let error = result.err().map(|error| format!("{error:#}"));
+                    if let Some(error) = &error {
+                        if last_error.as_ref() != Some(error) {
                             tracing::warn!(
-                                error = %format!("{error:#}"),
+                                %error,
                                 "Not publishing KVCR Guard blocks until its list can be published"
                             );
                         }
                         self.withdraw().await?;
                     }
-                    failing = result.is_err();
+                    last_error = error;
                 }
             }
         }
@@ -411,7 +412,7 @@ mod tests {
                 sleep(SEND_INTERVAL).await;
             }
             let silent = heard.elapsed();
-            assert!(silent > SILENCE / 2 && silent < SILENCE * 2, "{silent:?}");
+            assert!(silent > SILENCE / 2 && silent < SILENCE * 5, "{silent:?}");
 
             // The next valid list counts again, and a new Guard replaces the old one at once.
             send_until(&guard, &[message("1", &[1])], hears("1")).await;

@@ -2032,8 +2032,7 @@ async fn finish_owner_recovery(
                 )
                 .await?;
                 // Keep buffering until the post-recovery status confirms readiness.
-                let recovered_cursor =
-                    apply_recovery_tail(indexer, &plan, recovered_cursor, &ingest, false).await?;
+                apply_recovery_tail(indexer, &plan, recovered_cursor, &ingest, false).await?;
                 let Some(transport) = transport else {
                     anyhow::bail!("state-agent recovery transport disappeared");
                 };
@@ -2460,7 +2459,8 @@ mod tests {
 
     use super::*;
     use crate::membership::{
-        KvEventSource, KvSourceMembershipView, KvStateEndpointResolution,
+        KvEventSource, KvSourceMembershipCoordinator, KvSourceMembershipView,
+        KvStateEndpointResolution,
         kv_state_agent::{
             KvStateIngressProtocol, KvStateProjectionResolution, KvStateUnknownReason,
             resolve_kv_state_projection,
@@ -3005,7 +3005,13 @@ mod tests {
         .await?;
         let component = drt.namespace("ns")?.component("router")?;
         let transport = Arc::new(RuntimeWorkerQueryTransport::new(&component).await?);
-        let (_membership_tx, membership) = watch::channel(membership_view(&[]));
+        let (_workers_tx, workers) = watch::channel(HashMap::new());
+        let membership = KvSourceMembershipCoordinator::start(
+            source.kv_state_endpoint.clone(),
+            workers,
+            drt.discovery(),
+        )
+        .subscribe();
         let (tx, mut results) = mpsc::unbounded_channel();
 
         finish_owner_recovery(

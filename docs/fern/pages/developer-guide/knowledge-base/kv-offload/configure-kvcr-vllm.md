@@ -181,7 +181,14 @@ Before you start:
 - Run aggregated workers that use the [KV state agent](kvcr.md#the-kv-state-agent). The router sends hints only between workers of the same type, and the Guard counts as aggregated.
 - Set the same compatibility digest on the Guard and on every worker.
 
-1. Start the Guard with `--residency-port 7001 --vllm-group-count 1`.
+1. Start the Guard service with these options added. They require `--guard-count 1`:
+
+   ```bash
+     --control-port 23290 \
+     --control-advertise-host 10.0.0.5 \
+     --residency-port 7001 \
+     --vllm-group-count 1
+   ```
 
 2. Start one process per Guard, before the workers fill their caches. It can run on any host that reaches the Guard's port, and it can start before the Guard. It ignores the slot options and has no health endpoint:
 
@@ -195,7 +202,7 @@ Before you start:
 
    | Option | Meaning |
    |---|---|
-   | `--guard-address` | The Guard's host or IP address, with the port from step 1. |
+   | `--guard-address` | The Guard's IP address, with the `--residency-port` from step 1. A hostname works too, but a DNS lookup that hangs can delay the withdrawal of the Guard's blocks and the exit of this process. |
    | `--guard-kv-state-endpoint` | The workers' endpoint, as `namespace/component/endpoint`. The namespace must be this process's `DYN_NAMESPACE`. Workers with `DYN_NAMESPACE_WORKER_SUFFIX` add it to their namespace, and this process does not: use the full `<base>-<suffix>` in both places. |
    | `--guard-owner-id` | The Guard's cache owner ID. Copy a worker's `cache_owner_ids` value and change only the last segment. |
    | `--guard-block-size` | The workers' `--block-size`. |
