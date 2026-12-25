@@ -46,7 +46,7 @@ use dynamo_state_sync::membership::{
     KvSourceMembershipCoordinator, kv_state_agent::KV_STATE_EVENT_TOPIC_V2,
 };
 use futures::StreamExt;
-use tokio::{sync::watch, task::JoinHandle, time::Instant};
+use tokio::{sync::watch, time::Instant};
 
 const BLOCK_SIZE: u32 = 64;
 const WORKER_ID: u64 = 7;
@@ -250,51 +250,20 @@ async fn feed_producer(
     }
 }
 
-/// Start a producer, then an engine and a Guard that sends what the returned channel holds.
-fn start_guard(
-    endpoint: &Endpoint,
-    prompt: &[u32],
-) -> Result<(
-    JoinHandle<Result<()>>,
-    JoinHandle<Result<()>>,
-    watch::Sender<Option<serde_json::Value>>,
-)> {
-    let address = free_address()?;
-    let producer = tokio::spawn(run_guard_producer(
-        endpoint.component().endpoint("guard"),
-        serde_json::from_value(serde_json::json!({
-            "address": &address,
-            "kv_state_endpoint": endpoint.id().to_string(),
-            "owner_id": owner_id(4).to_string(),
-            "block_size": BLOCK_SIZE,
-        }))?,
-    ));
-    let (guard, lists) = watch::channel(None);
-    let events = engine_stores(owner_id(5), prompt)?;
-    let sender = tokio::spawn(feed_producer(endpoint.clone(), events, address, lists));
-    Ok((producer, sender, guard))
-}
-
-/// Put a relay between the Guard's cache owner and the routers that start after this returns.
-/// It loses the owner's messages, and counts them, while `lossy` is set.
-async fn relay_guard_events(
-    endpoint: &Endpoint,
-    lossy: watch::Receiver<bool>,
-    lost: watch::Sender<usize>,
-) -> Result<()> {
+/// Put a relay between the published Guard's cache owner and the routers. It loses as many of the
+/// owner's next messages as the returned channel says, and counts down.
+async fn relay_guard_events(endpoint: &Endpoint) -> Result<watch::Sender<usize>> {
     let discovery = endpoint.drt().discovery();
-    let publisher_id = loop {
-        let sources = DiscoveryQuery::EventSources(EventSourceQuery::all());
-        match discovery.list(sources).await?.first() {
-            Some(DiscoveryInstance::EventSource { publisher_id, .. }) => break *publisher_id,
-            _ => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
+    let sources = DiscoveryQuery::EventSources(EventSourceQuery::all());
+    let sources = discovery.list(sources).await?;
+    let [DiscoveryInstance::EventSource { publisher_id, .. }] = &sources[..] else {
+        anyhow::bail!("expected one cache owner, got {sources:?}");
     };
     let query = EventChannelQuery::endpoint_topic(endpoint.id(), KV_STATE_EVENT_TOPIC_V2);
     let channels = discovery.list(DiscoveryQuery::EventChannels(query)).await?;
     let mut channel = channels
         .into_iter()
-        .find(|channel| channel.instance_id() == publisher_id)
+        .find(|channel| channel.instance_id() == *publisher_id)
         .context("the Guard's cache owner has no event channel")?;
     discovery.unregister(channel.clone()).await?;
     let DiscoveryInstance::EventChannel { transport, .. } = &mut channel else {
@@ -309,16 +278,21 @@ async fn relay_guard_events(
     let mut from_owner = connect_sub_socket(&owner, None).await?;
     let to_routers = bind_pub_socket(&relay).await?;
     discovery.register_instance(channel).await?;
+    let to_lose = watch::Sender::new(0);
+    let lose = to_lose.clone();
     tokio::spawn(async move {
         while let Some(Ok(message)) = from_owner.next().await {
-            if *lossy.borrow() {
-                lost.send_modify(|lost| *lost += 1);
-            } else {
+            let lost = lose.send_if_modified(|left| {
+                let lost = *left > 0;
+                *left = left.saturating_sub(1);
+                lost
+            });
+            if !lost {
                 let _ = send_multipart(&to_routers, multipart_message(message)).await;
             }
         }
     });
-    Ok(())
+    Ok(to_lose)
 }
 
 #[tokio::test]
@@ -328,12 +302,28 @@ async fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
     let (_workers_tx, workers) = watch::channel(one_worker()?);
     let prompt: Vec<u32> = (1000..1257).collect();
 
-    let (producer, sender, guard) = start_guard(&endpoint, &prompt)?;
+
+    // The producer starts before the Guard.
+    let address = free_address()?;
+    let producer = tokio::spawn(run_guard_producer(
+        endpoint.component().endpoint("guard"),
+        serde_json::from_value(serde_json::json!({
+            "address": &address,
+            "kv_state_endpoint": endpoint.id().to_string(),
+            "owner_id": owner_id(4).to_string(),
+            "block_size": BLOCK_SIZE,
+        }))?,
+    ));
+    let (guard, lists) = watch::channel(None);
+    let events = engine_stores(owner_id(5), &prompt)?;
+    let sender = tokio::spawn(feed_producer(endpoint.clone(), events, address, lists));
     let router = start_router(&endpoint, workers.clone(), config.clone()).await?;
     wait_for_fetch(&router, &prompt, GUARD, &[]).await?;
 
     guard.send(list(GUARD, "1", &NATIVE_IDS))?;
     wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS).await?;
+
+    let to_lose = relay_guard_events(&endpoint).await?;
 
     // A later router recovers the same inventory and then follows it too.
     let late_router = start_router(&endpoint, workers, config).await?;
@@ -343,9 +333,25 @@ async fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
     wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS[..1]).await?;
     wait_for_fetch(&late_router, &prompt, GUARD, &NATIVE_IDS[..1]).await?;
 
-    // A restarted Guard's blocks are published again under its new address.
     guard.send(list(GUARD, "1", &NATIVE_IDS))?;
     wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS).await?;
+    wait_for_fetch(&late_router, &prompt, GUARD, &NATIVE_IDS).await?;
+
+    // Both routers miss the last change, and still learn about it while nothing else changes.
+    to_lose.send_replace(1);
+    guard.send(list(GUARD, "1", &NATIVE_IDS[..3]))?;
+    to_lose.subscribe().wait_for(|left| *left == 0).await?;
+    let lost = Instant::now();
+    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS).await?;
+    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS[..3]).await?;
+    wait_for_fetch(&late_router, &prompt, GUARD, &NATIVE_IDS[..3]).await?;
+    assert!(
+        lost.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        lost.elapsed()
+    );
+
+    // A restarted Guard's blocks are published again under its new address.
     guard.send(list(RESTARTED_GUARD, "2", &NATIVE_IDS[..2]))?;
     wait_for_fetch(&router, &prompt, RESTARTED_GUARD, &NATIVE_IDS[..2]).await?;
 
@@ -355,37 +361,6 @@ async fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
     guard.send(list(RESTARTED_GUARD, "2", &NATIVE_IDS[..2]))?;
     wait_for_fetch(&router, &prompt, RESTARTED_GUARD, &NATIVE_IDS[..2]).await?;
     wait_for_fetch(&late_router, &prompt, RESTARTED_GUARD, &NATIVE_IDS[..2]).await?;
-
-    sender.abort();
-    endpoint.drt().shutdown();
-    tokio::time::timeout(Duration::from_secs(10), producer).await??
-}
-
-#[tokio::test]
-async fn router_recovers_from_a_lost_last_removal() -> Result<()> {
-    let mut policy = tempfile::NamedTempFile::new()?;
-    let (endpoint, config) = serving_endpoint(&mut policy).await?;
-    let (_workers_tx, workers) = watch::channel(one_worker()?);
-    let prompt: Vec<u32> = (1000..1257).collect();
-
-    let (producer, sender, guard) = start_guard(&endpoint, &prompt)?;
-    guard.send(list(GUARD, "1", &NATIVE_IDS))?;
-    let (lossy, is_lossy) = watch::channel(false);
-    let (lost, mut losses) = watch::channel(0);
-    relay_guard_events(&endpoint, is_lossy, lost).await?;
-    let router = start_router(&endpoint, workers, config).await?;
-    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS).await?;
-
-    lossy.send(true)?;
-    guard.send(list(GUARD, "1", &NATIVE_IDS[..3]))?;
-    losses.wait_for(|lost| *lost == 1).await?;
-    let removed = Instant::now();
-    lossy.send(false)?;
-    // The router still hints the block, and nothing changes any more.
-    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS).await?;
-    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS[..3]).await?;
-    let corrected = removed.elapsed();
-    assert!(corrected < Duration::from_secs(8), "{corrected:?}");
 
     sender.abort();
     endpoint.drt().shutdown();
