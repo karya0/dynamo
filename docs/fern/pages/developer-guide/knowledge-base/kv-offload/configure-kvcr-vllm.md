@@ -175,6 +175,9 @@ A [capacity-only Guard](https://github.com/ai-dynamo/kvcr/blob/main/docs/dev-gui
 
 Dynamo does not fill the Guard. Whatever sends it blocks (KVCR `kv.prefetch` or `kv.move`) must be configured with the address set by the Guard's `--control-advertise-host` and `--control-port`. Do not wait for that address in the list: the Guard sends nothing until it accepts its first blocks.
 
+> [!WARNING]
+> **Weight changes.** Block keys do not include the model weights, and neither a prefix cache reset nor `kv.invalidate` clears a capacity-only KVCR Guard. After changing weights in place, or overwriting a LoRA adapter at the same path, use a new cache salt on every request; or stop traffic, update the weights, restart the workers with their KVCR pools, and then restart the Guard. Otherwise a worker can load blocks computed with the old weights and return wrong output. Restarting the Guard alone is not enough.
+
 Before you start:
 
 - Upgrade every router first. An older router ignores the Guard, and briefly drops its other cache owners each time a Guard starts or stops. It does the same when a Guard's process withdraws its blocks and publishes them again, after 3 seconds without a list or a failed publish.
@@ -213,10 +216,15 @@ The process logs how many blocks the Guard listed, how many of them it published
 
 Limits:
 
-- The process learns what each block contains from the KV events of workers, and of other Guards' processes. It keeps this only in memory and cannot replay the events. When it restarts, the Guard still holds its blocks, but the router gets no hints for them. A block gets hints again once a worker stores it again, or another Guard's process publishes it again.
-- If the subscription to the workers' KV events fails, the process withdraws the Guard's blocks and subscribes again after 1 second. It keeps what it learned, but misses the events in between. A block stored only then stays unknown, and gets no hints, until it is stored or published again. The log counts it as unknown if the Guard lists it. A silent Guard does not interrupt this subscription.
-- After 3 seconds without a valid list, the process withdraws all of the Guard's blocks. It publishes them again when the next list arrives. Until a withdrawal reaches the router, a hint can name a block that is gone; the worker then computes it.
-- If the router misses the last change to the Guard's blocks, it can use the old state for about 6 seconds.
+- The process learns what a block contains from the KV events of workers, and of other Guards' processes. It keeps this only in memory and cannot replay the events. A block that it does not know gets no hints until a worker stores it again, or another Guard's process publishes it again. It does not know a block that:
+  - was stored before the process started or restarted.
+  - reaches the Guard only after workers have stored 32,768 to 65,536 other blocks since.
+  - was stored while the process had no subscription to the KV events. When the subscription fails, the process withdraws the Guard's blocks and subscribes again after 1 second. A failed connection to the Guard does not interrupt the subscription.
+- After 3 seconds without a valid list, the process withdraws all of the Guard's blocks, and publishes them again when the next list arrives. If that list arrives while a publication is still running, the process can miss the silence and keep the blocks; the list then corrects them.
+- The process sends one event per block, also when it publishes all blocks again. If the list changes during a long publication, the old one is still sent to the end, and the workers' KV events wait. Only a silent or restarted Guard stops it early.
+- If the router misses the last change to the Guard's blocks, it notices after about 6 seconds and then needs a new snapshot. It retries until it gets one, so the total time has no upper bound.
+- A process that is killed cannot withdraw the blocks. Its record expires after 10 seconds with `file` discovery and 30 seconds with `etcd` (`ETCD_LEASE_TTL`). With `kubernetes`, it stays until the Pod is no longer ready.
+- In all these cases, a hint can name a block that is gone; the worker then computes it.
 - The Guard has no topology domain. A worker whose `kv_transfer_domain` is required gets no hints for it.
 
 ## Configuration Reference

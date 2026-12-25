@@ -223,12 +223,12 @@ impl GuardJoin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use dynamo_kv_hashing::LocalBlockHash;
 
     /// A cache owner in indexer domain `domain`.
-    fn owner(domain: u8, slot: u8) -> CacheOwnerId {
+    pub(crate) fn owner(domain: u8, slot: u8) -> CacheOwnerId {
         format!("{domain:032x}:{0:032x}/{0:016x}/{slot:032x}", 1)
             .parse()
             .unwrap()
@@ -239,7 +239,11 @@ mod tests {
     }
 
     /// `source` stores the blocks `ids` as one chain.
-    fn store(source: CacheOwnerId, rank: u32, ids: impl IntoIterator<Item = u64>) -> RouterEvent {
+    pub(crate) fn store(
+        source: CacheOwnerId,
+        rank: u32,
+        ids: impl IntoIterator<Item = u64>,
+    ) -> RouterEvent {
         let blocks = ids
             .into_iter()
             .map(|id| KvCacheStoredBlockData {

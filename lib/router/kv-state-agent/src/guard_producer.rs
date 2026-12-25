@@ -323,11 +323,7 @@ impl GuardProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_kv_events::{
-        event::{KvCacheEvent, KvCacheStoreData, KvCacheStoredBlockData},
-        residency::StorageTier,
-    };
-    use dynamo_kv_hashing::LocalBlockHash;
+    use crate::guard_join::tests::{owner, store};
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
         discovery::{DiscoveryQuery, EventSourceQuery},
@@ -454,28 +450,6 @@ mod tests {
         assert!(feed.borrow().is_none());
     }
 
-    /// A Stored event of block `id` from the cache owner `owner`.
-    fn store(owner: CacheOwnerId, id: u64) -> RouterEvent {
-        let event = KvCacheEvent {
-            event_id: 0,
-            data: KvCacheEventData::Stored(KvCacheStoreData {
-                parent_hash: None,
-                start_position: Some(0),
-                blocks: vec![KvCacheStoredBlockData {
-                    block_hash: BlockHash(id),
-                    tokens_hash: LocalBlockHash(id),
-                    mm_extra_info: None,
-                }],
-            }),
-            dp_rank: RANK,
-        };
-        RouterEvent::with_cache_owner(0, event, StorageTier::HostPinned, owner)
-    }
-
-    fn owner(slot: u8) -> String {
-        format!("{0:032x}:{0:032x}/{0:016x}/{slot:032x}", 1)
-    }
-
     /// A producer that has heard a worker store block 1.
     async fn producer(address: &str, discovery: kv::Selector) -> Result<GuardProducer> {
         let config = DistributedConfig {
@@ -492,11 +466,11 @@ mod tests {
             GuardProducerConfig {
                 address: address.to_string(),
                 kv_state_endpoint: "guard/worker/generate".to_string(),
-                owner_id: owner(2),
+                owner_id: owner(1, 2).to_string(),
                 block_size: 4,
             },
         )?;
-        producer.join.observe(&store(owner(1).parse()?, 1));
+        producer.join.observe(&store(owner(1, 1), RANK, [1]));
         Ok(producer)
     }
 
@@ -588,7 +562,7 @@ mod tests {
         let list =
             |incarnation, ids| Some(rmp_serde::from_slice(&message(incarnation, ids)).unwrap());
         let guard = ("tcp://guard:9000".to_string(), "1".to_string());
-        let events = vec![store(owner(2).parse()?, 1); 3];
+        let events = vec![store(owner(1, 2), RANK, [1]); 3];
         // What the Guard's list is during the first publish, and how many events are published.
         for (newer, expected) in [(list("1", &[2]), 3), (list("2", &[1]), 1), (None, 1)] {
             let (newest, feed) = watch::channel(list("1", &[1]));
