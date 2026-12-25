@@ -56,6 +56,8 @@ pub fn attachment_record_id(publisher_id: PublisherId, generation: u64) -> Publi
 pub enum KvStateIngressProtocol {
     FrameworkV1,
     VllmResidencyV1,
+    /// A cache owner with no engine, such as a KVCR Guard, publishes its own residency.
+    StandaloneResidencyV1,
     /// HiCache backend memory is owned by the attached engine, not a Guard.
     #[serde(rename = "sglang_hicache_v1")]
     SglangHiCacheV1,
@@ -63,7 +65,10 @@ pub enum KvStateIngressProtocol {
 
 impl KvStateIngressProtocol {
     pub fn supports_owned_residency(self) -> bool {
-        matches!(self, Self::VllmResidencyV1 | Self::SglangHiCacheV1)
+        matches!(
+            self,
+            Self::VllmResidencyV1 | Self::StandaloneResidencyV1 | Self::SglangHiCacheV1
+        )
     }
 
     /// True when every slot of this protocol holds engine-owned inventory.
