@@ -61,10 +61,12 @@ uuid = { workspace = true }
 [dev-dependencies]
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-kv-router = { workspace = true, features = ["testing"] }
+dynamo-kv-state-agent = { workspace = true }
 dynamo-preprocessor = { workspace = true }
 dynamo-runtime = { workspace = true, features = ["testing"] }
 dynamo-state-sync = { workspace = true, features = ["testing"] }
 dynamo-tokenizers = { workspace = true }
+rmp-serde = { workspace = true }
 rstest = "0.18.2"
 serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
