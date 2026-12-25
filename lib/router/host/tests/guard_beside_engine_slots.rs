@@ -1214,6 +1214,78 @@ async fn case_7_late_router_with_a_full_list() -> Result<()> {
     Ok(())
 }
 
+/// How long 16,384 blocks take, and when a list that arrives meanwhile is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs GUARD_TEST_PYTHON and its own process"]
+async fn newer_list_during_a_long_publish() -> Result<()> {
+    let (cluster, _agent, mut engine) = Cluster::with_engine(true).await?;
+    let chains: Vec<Chain> = (0..256)
+        .map(|index| Chain {
+            base: 1000 + index,
+            blocks: 64,
+        })
+        .collect();
+    for chain in &chains {
+        engine.store(*chain)?;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    eventually("router sees the engine's 16,384 blocks", 60, async || {
+        view(&cluster.router, chains[255]).await.held_by(&engine) == 64
+    })
+    .await?;
+    let mut events = EventSubscriber::for_endpoint_id(
+        cluster.endpoint.drt(),
+        &cluster.endpoint.id(),
+        KV_STATE_EVENT_TOPIC_V2,
+    )
+    .await?
+    .typed::<Vec<RouterEvent>>();
+    let ids: Vec<u64> = chains.iter().flat_map(|chain| chain.ids()).collect();
+    let guard = Guard::bind(cluster.guard_port, list(GUARD, "1", &ids)).await?;
+    // The newer list drops the first chain and adds another one.
+    let mut newer = list(GUARD, "1", &[&ids[64..], &LATER.ids()].concat());
+    let (mut heard, mut first, mut sent, mut replaced) = (0, None, None, None);
+    let deadline = tokio::time::sleep(Duration::from_secs(60));
+    tokio::pin!(deadline);
+    // The first list, 64 removals and 4 more blocks. The first events can go unheard.
+    while replaced.is_none_or(|(_, at): (usize, Instant)| at.elapsed() < Duration::from_secs(2)) {
+        let batch = tokio::select! {
+            _ = &mut deadline => anyhow::bail!("the newer list was not published"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+            batch = events.next() => batch.context("the event stream ended")??.1,
+        };
+        for event in batch {
+            if event.state_source != Some(owner_id(GUARD_SLOT)) {
+                continue;
+            }
+            first.get_or_insert_with(Instant::now);
+            let removal = matches!(
+                event.event.data,
+                dynamo_kv_events::event::KvCacheEventData::Removed(_)
+            );
+            if removal && replaced.is_none() {
+                replaced = Some((heard, Instant::now()));
+            }
+            heard += 1;
+            if heard == 1000 {
+                guard.set(newer.take());
+                sent = Some(Instant::now());
+            }
+        }
+    }
+    let (first, sent) = (first.unwrap(), sent.unwrap());
+    let (before, at) = replaced.unwrap();
+    println!(
+        "  first event to the newer list's first event: {:.2} s, after {before} events",
+        (at - first).as_secs_f64()
+    );
+    println!(
+        "  newer list set to its first event: {:.2} s; events in all: {heard}",
+        (at - sent).as_secs_f64()
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs GUARD_TEST_PYTHON and its own process"]
 async fn producer_failures_leave_the_engine_slot_alone() -> Result<()> {
