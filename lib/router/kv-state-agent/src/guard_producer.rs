@@ -428,7 +428,8 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.to_string(), expected);
-            assert_eq!(sent, 4);
+            // The renewed list expires 5 s in, before the fourth event at 6 s.
+            assert_eq!(sent, 3);
         }
         Ok(())
     }
