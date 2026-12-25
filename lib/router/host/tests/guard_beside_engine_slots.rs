@@ -579,6 +579,26 @@ asyncio.run(main())
         Watch { stop, task }
     }
 
+    /// Count the events of the Guard's source on the event plane.
+    async fn count_guard_events(&self) -> Result<Arc<AtomicUsize>> {
+        let mut events = EventSubscriber::for_endpoint_id(
+            self.endpoint.drt(),
+            &self.endpoint.id(),
+            KV_STATE_EVENT_TOPIC_V2,
+        )
+        .await?
+        .typed::<Vec<RouterEvent>>();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        tokio::spawn(async move {
+            while let Some(Ok((_, batch))) = events.next().await {
+                let guard = |event: &&RouterEvent| event.state_source == Some(owner_id(GUARD_SLOT));
+                counted.fetch_add(batch.iter().filter(guard).count(), Ordering::Relaxed);
+            }
+        });
+        Ok(count)
+    }
+
     fn watch_engine(&self, engine: &Engine) -> Watch {
         let worker = engine.worker;
         self.watch(ENGINE, move |view| view.hits.get(&worker) == Some(&4))
@@ -1071,21 +1091,7 @@ async fn case_4_guard_vanishes_without_closing() -> Result<()> {
 #[ignore = "needs GUARD_TEST_PYTHON and its own process"]
 async fn case_5_and_6_unchanged_and_shorter_list() -> Result<()> {
     let (cluster, _agent, engine) = Cluster::with_engine(true).await?;
-    let mut events = EventSubscriber::for_endpoint_id(
-        cluster.endpoint.drt(),
-        &cluster.endpoint.id(),
-        KV_STATE_EVENT_TOPIC_V2,
-    )
-    .await?
-    .typed::<Vec<RouterEvent>>();
-    let count = Arc::new(AtomicUsize::new(0));
-    let counted = count.clone();
-    tokio::spawn(async move {
-        while let Some(Ok((_, batch))) = events.next().await {
-            let guard = |event: &&RouterEvent| event.state_source == Some(owner_id(GUARD_SLOT));
-            counted.fetch_add(batch.iter().filter(guard).count(), Ordering::Relaxed);
-        }
-    });
+    let count = cluster.count_guard_events().await?;
     let steady = cluster.watch_engine(&engine);
     let ids = HELD.ids();
     let guard = Guard::bind(cluster.guard_port, list(GUARD, "1", &ids)).await?;
@@ -1157,16 +1163,11 @@ async fn case_7_late_router_with_a_full_list() -> Result<()> {
         }
         true
     };
+    let count = cluster.count_guard_events().await?;
     let start = Instant::now();
     let _guard = Guard::bind(cluster.guard_port, message).await?;
-    // The owner exists and is still publishing.
-    eventually("the Guard's first blocks are visible", 30, async || {
-        for chain in &chains {
-            if view(&cluster.router, *chain).await.guard.is_some() {
-                return true;
-            }
-        }
-        false
+    eventually("Guard's owner is publishing", 30, async || {
+        count.load(Ordering::Relaxed) >= 4000
     })
     .await?;
     let during = start_router(
@@ -1175,6 +1176,12 @@ async fn case_7_late_router_with_a_full_list() -> Result<()> {
         cluster.config.clone(),
     )
     .await?;
+    let published = count.load(Ordering::Relaxed);
+    println!("  second router started after {published} of 16384 events");
+    ensure!(
+        published < 12_000,
+        "too late to be a router that joins during the publish"
+    );
     eventually("first router has all blocks", 120, async || {
         complete(&cluster.router).await
     })
@@ -1183,12 +1190,11 @@ async fn case_7_late_router_with_a_full_list() -> Result<()> {
         "  Guard bound to all visible: {:.2} s",
         start.elapsed().as_secs_f64()
     );
-    eventually(
-        "router that joined during the publish has all blocks",
-        120,
-        async || complete(&during).await,
-    )
+    eventually("second router has all blocks", 120, async || {
+        complete(&during).await
+    })
     .await?;
+    println!("  events in the end: {}", count.load(Ordering::Relaxed));
     let start = Instant::now();
     let late = start_router(
         &cluster.endpoint,
