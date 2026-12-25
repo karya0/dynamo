@@ -239,7 +239,9 @@ async fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
     let (endpoint, config) = serving_endpoint(&mut policy).await?;
     let (_workers_tx, workers) = watch::channel(one_worker()?);
     let prompt: Vec<u32> = (1000..1257).collect();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
     let address = format!("tcp://127.0.0.1:{port}");
     let cut = |endpoint: &str, incarnation: &str, ids: &[u64]| {
         Some(serde_json::json!({

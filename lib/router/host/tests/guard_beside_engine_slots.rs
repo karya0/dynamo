@@ -219,7 +219,12 @@ struct Process(Child);
 impl Process {
     fn signal(&mut self, signal: &str) -> Result<()> {
         let pid = self.0.id().to_string();
-        ensure!(Command::new("kill").args([signal, &pid]).status()?.success());
+        ensure!(
+            Command::new("kill")
+                .args([signal, &pid])
+                .status()?
+                .success()
+        );
         let start = Instant::now();
         while self.0.try_wait()?.is_none() {
             ensure!(start.elapsed() < Duration::from_secs(20), "still running");
@@ -461,7 +466,10 @@ asyncio.run(main())
         command
             .args(["engine_process", "--exact", "--ignored", "--nocapture"])
             .env("GUARD_TEST_ENGINE", &ready)
-            .env("GUARD_TEST_PROCESS_LOCAL", if process_local { "1" } else { "0" })
+            .env(
+                "GUARD_TEST_PROCESS_LOCAL",
+                if process_local { "1" } else { "0" },
+            )
             .env("DYN_FILE_KV", self.directory.path())
             .stdin(Stdio::piped())
             .stdout(log.try_clone()?)
@@ -519,11 +527,23 @@ asyncio.run(main())
         Ok(engine)
     }
 
-    async fn wait_guard(&self, label: &str, seconds: u64, chain: Chain, expected: Seen) -> Result<Duration> {
+    async fn wait_guard(
+        &self,
+        label: &str,
+        seconds: u64,
+        chain: Chain,
+        expected: Seen,
+    ) -> Result<Duration> {
         wait_guard(&self.router, label, seconds, chain, expected).await
     }
 
-    async fn wait_hint(&self, label: &str, seconds: u64, chain: Chain, expected: Hint) -> Result<Duration> {
+    async fn wait_hint(
+        &self,
+        label: &str,
+        seconds: u64,
+        chain: Chain,
+        expected: Hint,
+    ) -> Result<Duration> {
         eventually(label, seconds, async || {
             hint(&self.router, chain).await.unwrap() == expected
         })
@@ -721,18 +741,34 @@ fn fetch(address: &str, chain: Chain) -> Hint {
     Some((address.to_string(), chain.ids()))
 }
 
-async fn eventually(label: &str, seconds: u64, mut done: impl AsyncFnMut() -> bool) -> Result<Duration> {
+async fn eventually(
+    label: &str,
+    seconds: u64,
+    mut done: impl AsyncFnMut() -> bool,
+) -> Result<Duration> {
     let start = Instant::now();
     while !done().await {
-        ensure!(start.elapsed() < Duration::from_secs(seconds), "{label}: not within {seconds} s");
+        ensure!(
+            start.elapsed() < Duration::from_secs(seconds),
+            "{label}: not within {seconds} s"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     println!("  {label}: {:.2} s", start.elapsed().as_secs_f64());
     Ok(start.elapsed())
 }
 
-async fn wait_guard(router: &KvRouter, label: &str, seconds: u64, chain: Chain, expected: Seen) -> Result<Duration> {
-    eventually(label, seconds, async || view(router, chain).await.guard == expected).await
+async fn wait_guard(
+    router: &KvRouter,
+    label: &str,
+    seconds: u64,
+    chain: Chain,
+    expected: Seen,
+) -> Result<Duration> {
+    eventually(label, seconds, async || {
+        view(router, chain).await.guard == expected
+    })
+    .await
 }
 
 // ---- The cases.
@@ -745,7 +781,14 @@ async fn case_1_guard_beside_an_engine_slot() -> Result<()> {
     ensure!(hint(&cluster.router, HELD).await?.is_none());
     let steady = cluster.watch_engine(&engine);
     let _guard = Guard::bind(cluster.guard_port, list(GUARD, "1", &HELD.ids())).await?;
-    cluster.wait_guard("Guard bound to its blocks visible", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard(
+            "Guard bound to its blocks visible",
+            15,
+            HELD,
+            held(GUARD, 4),
+        )
+        .await?;
     ensure!(hint(&cluster.router, HELD).await? == fetch(GUARD, HELD));
     ensure!(view(&cluster.router, HELD).await.held_by(&engine) == 0);
     let kept = view(&cluster.router, ENGINE).await;
@@ -760,18 +803,36 @@ async fn case_2_guard_restart() -> Result<()> {
     let (cluster, _agent, engine) = Cluster::with_engine(true).await?;
     let steady = cluster.watch_engine(&engine);
     let guard = Guard::bind(cluster.guard_port, list(GUARD, "1", &HELD.ids())).await?;
-    cluster.wait_guard("first list visible", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("first list visible", 15, HELD, held(GUARD, 4))
+        .await?;
 
     guard.stop().await;
     let guard = Guard::bind(cluster.guard_port, list(RESTARTED_GUARD, "2", &LATER.ids())).await?;
-    cluster.wait_guard("quick restart to new list visible", 15, LATER, held(RESTARTED_GUARD, 4)).await?;
+    cluster
+        .wait_guard(
+            "quick restart to new list visible",
+            15,
+            LATER,
+            held(RESTARTED_GUARD, 4),
+        )
+        .await?;
     ensure!(view(&cluster.router, HELD).await.guard.is_none());
 
     guard.stop().await;
     let guard = Guard::bind(cluster.guard_port, list(GUARD, "3", &[])).await?;
-    cluster.wait_guard("quick restart with an empty list to old blocks gone", 15, LATER, None).await?;
+    cluster
+        .wait_guard(
+            "quick restart with an empty list to old blocks gone",
+            15,
+            LATER,
+            None,
+        )
+        .await?;
     guard.set(list(GUARD, "3", &HELD.ids()));
-    cluster.wait_guard("its first blocks visible", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("its first blocks visible", 15, HELD, held(GUARD, 4))
+        .await?;
     steady.finish("engine slot during Guard restarts").await
 }
 
@@ -779,12 +840,16 @@ async fn case_2_guard_restart() -> Result<()> {
 async fn host_restart(signal: &str) -> Result<()> {
     let (cluster, mut agent, mut engine) = Cluster::with_engine(true).await?;
     let _guard = Guard::bind(cluster.guard_port, list(GUARD, "1", &HELD.ids())).await?;
-    cluster.wait_guard("before the restart", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("before the restart", 15, HELD, held(GUARD, 4))
+        .await?;
 
     agent.signal(signal)?;
     println!("  host stopped with {signal}, new host started");
     let _agent = cluster.agent_with_guard()?;
-    cluster.wait_guard("Guard's blocks withdrawn", 30, HELD, None).await?;
+    cluster
+        .wait_guard("Guard's blocks withdrawn", 30, HELD, None)
+        .await?;
     eventually("engine's blocks withdrawn", 30, async || {
         view(&cluster.router, ENGINE).await.held_by(&engine) == 0
     })
@@ -797,8 +862,14 @@ async fn host_restart(signal: &str) -> Result<()> {
             engine.store(chain)?;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
-        ensure!(view(&cluster.router, HELD).await.guard.is_none(), "Guard is back");
-        ensure!(view(&cluster.router, ENGINE).await.held_by(&engine) == 0, "worker is back");
+        ensure!(
+            view(&cluster.router, HELD).await.guard.is_none(),
+            "Guard is back"
+        );
+        ensure!(
+            view(&cluster.router, ENGINE).await.held_by(&engine) == 0,
+            "worker is back"
+        );
     }
     println!("  worker stores all the time: neither slot nor Guard is back within 60 s");
 
@@ -806,11 +877,26 @@ async fn host_restart(signal: &str) -> Result<()> {
     engine.detach()?;
     let mut engine = cluster.engine(true).await?;
     cluster.wait_attached(&mut engine, 30).await?;
-    cluster.never("the new worker is attached, Guard's blocks not back", 10, HELD).await?;
+    cluster
+        .never(
+            "the new worker is attached, Guard's blocks not back",
+            10,
+            HELD,
+        )
+        .await?;
     engine.store(HELD)?;
-    cluster.wait_guard("the new worker stored them once to Guard's blocks back", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard(
+            "the new worker stored them once to Guard's blocks back",
+            15,
+            HELD,
+            held(GUARD, 4),
+        )
+        .await?;
     engine.evict(HELD)?;
-    cluster.wait_hint("and hinted", 5, HELD, fetch(GUARD, HELD)).await?;
+    cluster
+        .wait_hint("and hinted", 5, HELD, fetch(GUARD, HELD))
+        .await?;
     Ok(())
 }
 
@@ -836,15 +922,30 @@ async fn case_3_producer_restart_only() -> Result<()> {
     let mut engine = cluster.populated_engine(true).await?;
     let steady = cluster.watch_engine(&engine);
     let _guard = Guard::bind(cluster.guard_port, list(GUARD, "1", &HELD.ids())).await?;
-    cluster.wait_guard("before the restart", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("before the restart", 15, HELD, held(GUARD, 4))
+        .await?;
 
     producer.signal("-TERM")?;
     let _producer = cluster.producer()?;
-    cluster.wait_guard("blocks withdrawn", 15, HELD, None).await?;
-    cluster.never("worker silent, Guard's blocks not back", 15, HELD).await?;
+    cluster
+        .wait_guard("blocks withdrawn", 15, HELD, None)
+        .await?;
+    cluster
+        .never("worker silent, Guard's blocks not back", 15, HELD)
+        .await?;
     engine.store(HELD)?;
-    cluster.wait_guard("worker stored them once to Guard's blocks back", 15, HELD, held(GUARD, 4)).await?;
-    steady.finish("engine slot during the producer's restart").await
+    cluster
+        .wait_guard(
+            "worker stored them once to Guard's blocks back",
+            15,
+            HELD,
+            held(GUARD, 4),
+        )
+        .await?;
+    steady
+        .finish("engine slot during the producer's restart")
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -854,19 +955,36 @@ async fn case_4_silent_and_unreachable_guard() -> Result<()> {
     let steady = cluster.watch_engine(&engine);
     let blocks = list(GUARD, "1", &HELD.ids());
     let guard = Guard::bind(cluster.guard_port, blocks.clone()).await?;
-    cluster.wait_guard("visible", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("visible", 15, HELD, held(GUARD, 4))
+        .await?;
 
     guard.set(None);
-    cluster.wait_guard("silent to withdrawn", 6, HELD, None).await?;
+    cluster
+        .wait_guard("silent to withdrawn", 6, HELD, None)
+        .await?;
     guard.set(blocks.clone());
-    cluster.wait_guard("speaks again to visible", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("speaks again to visible", 15, HELD, held(GUARD, 4))
+        .await?;
 
     guard.stop().await;
-    cluster.wait_guard("socket closed to withdrawn", 6, HELD, None).await?;
+    cluster
+        .wait_guard("socket closed to withdrawn", 6, HELD, None)
+        .await?;
     tokio::time::sleep(Duration::from_secs(20)).await;
     let _guard = Guard::bind(cluster.guard_port, blocks).await?;
-    cluster.wait_guard("bound again after 20 s to visible", 15, HELD, held(GUARD, 4)).await?;
-    steady.finish("engine slot during the Guard's silence").await
+    cluster
+        .wait_guard(
+            "bound again after 20 s to visible",
+            15,
+            HELD,
+            held(GUARD, 4),
+        )
+        .await?;
+    steady
+        .finish("engine slot during the Guard's silence")
+        .await
 }
 
 /// The Guard's host disappears without closing the connection, and comes back.
@@ -885,7 +1003,9 @@ async fn case_4_guard_vanishes_without_closing() -> Result<()> {
                 let current = *periods.borrow_and_update();
                 let mut guard = None;
                 if current.1 {
-                    guard = tokio::net::TcpStream::connect(("127.0.0.1", guard_port)).await.ok();
+                    guard = tokio::net::TcpStream::connect(("127.0.0.1", guard_port))
+                        .await
+                        .ok();
                 }
                 if let Some(guard) = &mut guard {
                     tokio::select! {
@@ -899,12 +1019,23 @@ async fn case_4_guard_vanishes_without_closing() -> Result<()> {
         }
     });
     let _guard = Guard::bind(guard_port, list(GUARD, "1", &HELD.ids())).await?;
-    cluster.wait_guard("visible", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("visible", 15, HELD, held(GUARD, 4))
+        .await?;
     period.send_replace((1, false));
-    cluster.wait_guard("vanished to withdrawn", 6, HELD, None).await?;
+    cluster
+        .wait_guard("vanished to withdrawn", 6, HELD, None)
+        .await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
     period.send_replace((2, true));
-    cluster.wait_guard("same address answers again to visible", 60, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard(
+            "same address answers again to visible",
+            60,
+            HELD,
+            held(GUARD, 4),
+        )
+        .await?;
     Ok(())
 }
 
@@ -930,20 +1061,33 @@ async fn case_5_and_6_unchanged_and_shorter_list() -> Result<()> {
     let steady = cluster.watch_engine(&engine);
     let ids = HELD.ids();
     let guard = Guard::bind(cluster.guard_port, list(GUARD, "1", &ids)).await?;
-    cluster.wait_guard("visible", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("visible", 15, HELD, held(GUARD, 4))
+        .await?;
     // The counter may have missed the first events of the Guard's new source. A change proves
     // that it hears the source now.
     guard.set(list(GUARD, "1", &ids[..3]));
-    cluster.wait_guard("one block dropped from the list to gone", 5, HELD, held(GUARD, 3)).await?;
+    cluster
+        .wait_guard(
+            "one block dropped from the list to gone",
+            5,
+            HELD,
+            held(GUARD, 3),
+        )
+        .await?;
     guard.set(list(GUARD, "1", &ids));
-    cluster.wait_guard("listed again to visible", 5, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("listed again to visible", 5, HELD, held(GUARD, 4))
+        .await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let before = count.load(Ordering::Relaxed);
     ensure!(before >= 2, "the counter hears nothing");
 
     let unchanged = cluster.watch(HELD, |view| view.guard == held(GUARD, 4));
     tokio::time::sleep(Duration::from_secs(20)).await;
-    unchanged.finish("Guard's blocks during 20 unchanged lists").await?;
+    unchanged
+        .finish("Guard's blocks during 20 unchanged lists")
+        .await?;
     let after = count.load(Ordering::Relaxed);
     println!("  Guard events before: {before}, after: {after}");
     ensure!(after == before);
@@ -972,7 +1116,11 @@ async fn case_7_late_router_with_a_full_list() -> Result<()> {
     .await?;
     let ids: Vec<u64> = chains.iter().flat_map(|chain| chain.ids()).collect();
     let message = list(GUARD, "1", &ids);
-    println!("  message: {} blocks, {} bytes", ids.len(), message.as_ref().unwrap().len());
+    println!(
+        "  message: {} blocks, {} bytes",
+        ids.len(),
+        message.as_ref().unwrap().len()
+    );
     let complete = async |router: &KvRouter| {
         for chain in &chains {
             if view(router, *chain).await.guard != held(GUARD, 64) {
@@ -993,14 +1141,41 @@ async fn case_7_late_router_with_a_full_list() -> Result<()> {
         false
     })
     .await?;
-    let during = start_router(&cluster.endpoint, cluster.workers.subscribe(), cluster.config.clone()).await?;
-    eventually("first router has all blocks", 120, async || complete(&cluster.router).await).await?;
-    println!("  Guard bound to all visible: {:.2} s", start.elapsed().as_secs_f64());
-    eventually("router that joined during the publish has all blocks", 120, async || complete(&during).await).await?;
+    let during = start_router(
+        &cluster.endpoint,
+        cluster.workers.subscribe(),
+        cluster.config.clone(),
+    )
+    .await?;
+    eventually("first router has all blocks", 120, async || {
+        complete(&cluster.router).await
+    })
+    .await?;
+    println!(
+        "  Guard bound to all visible: {:.2} s",
+        start.elapsed().as_secs_f64()
+    );
+    eventually(
+        "router that joined during the publish has all blocks",
+        120,
+        async || complete(&during).await,
+    )
+    .await?;
     let start = Instant::now();
-    let late = start_router(&cluster.endpoint, cluster.workers.subscribe(), cluster.config.clone()).await?;
-    eventually("router that joined later has all blocks", 120, async || complete(&late).await).await?;
-    println!("  later router started to all visible: {:.2} s", start.elapsed().as_secs_f64());
+    let late = start_router(
+        &cluster.endpoint,
+        cluster.workers.subscribe(),
+        cluster.config.clone(),
+    )
+    .await?;
+    eventually("router that joined later has all blocks", 120, async || {
+        complete(&late).await
+    })
+    .await?;
+    println!(
+        "  later router started to all visible: {:.2} s",
+        start.elapsed().as_secs_f64()
+    );
     ensure!(view(&late, ENGINE).await.held_by(&engine) == 4);
     Ok(())
 }
@@ -1011,13 +1186,21 @@ async fn producer_failures_leave_the_engine_slot_alone() -> Result<()> {
     let (cluster, agent, engine) = Cluster::with_engine(true).await?;
     let steady = cluster.watch_engine(&engine);
     let guard = Guard::bind(cluster.guard_port, list(GUARD, "1", &HELD.ids())).await?;
-    cluster.wait_guard("visible", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("visible", 15, HELD, held(GUARD, 4))
+        .await?;
     guard.set(Some(b"not a list".to_vec()));
-    cluster.wait_guard("only unreadable messages to withdrawn", 6, HELD, None).await?;
+    cluster
+        .wait_guard("only unreadable messages to withdrawn", 6, HELD, None)
+        .await?;
     tokio::time::sleep(Duration::from_secs(3)).await;
     guard.set(list(GUARD, "1", &HELD.ids()));
-    cluster.wait_guard("readable again to visible", 15, HELD, held(GUARD, 4)).await?;
-    steady.finish("engine slot during unreadable messages").await?;
+    cluster
+        .wait_guard("readable again to visible", 15, HELD, held(GUARD, 4))
+        .await?;
+    steady
+        .finish("engine slot during unreadable messages")
+        .await?;
     engine.detach()?;
     drop(agent);
 
@@ -1027,9 +1210,14 @@ async fn producer_failures_leave_the_engine_slot_alone() -> Result<()> {
     let engine = cluster.populated_engine(true).await?;
     let steady = cluster.watch_engine(&engine);
     tokio::time::sleep(Duration::from_secs(10)).await;
-    steady.finish("engine slot after the producer failed").await?;
+    steady
+        .finish("engine slot after the producer failed")
+        .await?;
     let log = std::fs::read_to_string(cluster.directory.path().with_extension("agent.log"))?;
-    ensure!(log.contains("Stopped publishing KVCR Guard blocks"), "the producer did not fail");
+    ensure!(
+        log.contains("Stopped publishing KVCR Guard blocks"),
+        "the producer did not fail"
+    );
     Ok(())
 }
 
@@ -1037,7 +1225,9 @@ async fn producer_failures_leave_the_engine_slot_alone() -> Result<()> {
 async fn worker_replacement(kill: bool, process_local: bool) -> Result<()> {
     let (cluster, _agent, engine) = Cluster::with_engine(process_local).await?;
     let guard = Guard::bind(cluster.guard_port, list(GUARD, "1", &HELD.ids())).await?;
-    cluster.wait_guard("before the replacement", 15, HELD, held(GUARD, 4)).await?;
+    cluster
+        .wait_guard("before the replacement", 15, HELD, held(GUARD, 4))
+        .await?;
     let steady = cluster.watch(HELD, |view| view.guard == held(GUARD, 4));
     let old = engine.worker;
     if kill {
@@ -1051,18 +1241,38 @@ async fn worker_replacement(kill: bool, process_local: bool) -> Result<()> {
 
     let mut engine = cluster.engine(process_local).await?;
     ensure!(engine.worker != old);
-    cluster.wait_hint("new worker known to the router to hint for the Guard's blocks", 10, HELD, fetch(GUARD, HELD)).await?;
+    cluster
+        .wait_hint(
+            "new worker known to the router to hint for the Guard's blocks",
+            10,
+            HELD,
+            fetch(GUARD, HELD),
+        )
+        .await?;
     cluster.wait_attached(&mut engine, 30).await?;
-    steady.finish("Guard's blocks during the replacement").await?;
+    steady
+        .finish("Guard's blocks during the replacement")
+        .await?;
 
     // Blocks that only the old worker described, and that the Guard lists only now.
     guard.set(list(GUARD, "1", &[HELD.ids(), LATER.ids()].concat()));
-    cluster.wait_hint("first listed after the old worker was gone", 10, LATER, fetch(GUARD, LATER)).await?;
+    cluster
+        .wait_hint(
+            "first listed after the old worker was gone",
+            10,
+            LATER,
+            fetch(GUARD, LATER),
+        )
+        .await?;
     // The Guard's owner is rebuilt from the join data alone.
     guard.set(None);
-    cluster.wait_guard("Guard silent to withdrawn", 6, HELD, None).await?;
+    cluster
+        .wait_guard("Guard silent to withdrawn", 6, HELD, None)
+        .await?;
     guard.set(list(GUARD, "1", &[HELD.ids(), LATER.ids()].concat()));
-    cluster.wait_hint("Guard back to hint", 15, HELD, fetch(GUARD, HELD)).await?;
+    cluster
+        .wait_hint("Guard back to hint", 15, HELD, fetch(GUARD, HELD))
+        .await?;
     // Longer than any lease in this setup.
     let steady = cluster.watch(HELD, |view| view.guard == held(GUARD, 4));
     tokio::time::sleep(Duration::from_secs(45)).await;
