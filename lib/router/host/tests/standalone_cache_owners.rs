@@ -278,7 +278,7 @@ async fn relay_guard_events(endpoint: &Endpoint) -> Result<watch::Sender<usize>>
     let mut from_owner = connect_sub_socket(&owner, None).await?;
     let to_routers = bind_pub_socket(&relay).await?;
     discovery.register_instance(channel).await?;
-    let to_lose = watch::Sender::new(0);
+    let to_lose = watch::Sender::new(0_usize);
     let lose = to_lose.clone();
     tokio::spawn(async move {
         while let Some(Ok(message)) = from_owner.next().await {
@@ -301,7 +301,6 @@ async fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
     let (endpoint, config) = serving_endpoint(&mut policy).await?;
     let (_workers_tx, workers) = watch::channel(one_worker()?);
     let prompt: Vec<u32> = (1000..1257).collect();
-
 
     // The producer starts before the Guard.
     let address = free_address()?;
