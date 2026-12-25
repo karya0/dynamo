@@ -545,7 +545,8 @@ asyncio.run(main())
         expected: Hint,
     ) -> Result<Duration> {
         eventually(label, seconds, async || {
-            hint(&self.router, chain).await.unwrap() == expected
+            // Routing fails until the scheduler knows the worker.
+            matches!(hint(&self.router, chain).await, Ok(hint) if hint == expected)
         })
         .await
     }
@@ -946,6 +947,33 @@ async fn case_3_producer_restart_only() -> Result<()> {
     steady
         .finish("engine slot during the producer's restart")
         .await
+}
+
+/// For comparison: the host restarts while the producer runs in a process of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs GUARD_TEST_PYTHON and its own process"]
+async fn case_3_host_restart_with_a_separate_producer() -> Result<()> {
+    let cluster = Cluster::new().await?;
+    let mut agent = cluster.agent(None)?;
+    let _producer = cluster.producer()?;
+    let engine = cluster.populated_engine(true).await?;
+    let _guard = Guard::bind(cluster.guard_port, list(GUARD, "1", &HELD.ids())).await?;
+    cluster
+        .wait_guard("before the restart", 15, HELD, held(GUARD, 4))
+        .await?;
+    let steady = cluster.watch(HELD, |view| view.guard == held(GUARD, 4));
+    agent.signal("-TERM")?;
+    let _agent = cluster.agent(None)?;
+    eventually("engine's blocks withdrawn", 30, async || {
+        view(&cluster.router, ENGINE).await.held_by(&engine) == 0
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    steady
+        .finish("Guard's blocks during the host's restart")
+        .await?;
+    ensure!(hint(&cluster.router, HELD).await? == fetch(GUARD, HELD));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
