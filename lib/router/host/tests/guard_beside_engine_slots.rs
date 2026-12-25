@@ -542,7 +542,7 @@ asyncio.run(main())
     }
 
     /// Watch `chain` until [`Watch::finish`].
-    fn watch(&self, chain: Chain, ok: impl Fn(View) -> bool + Send + 'static) -> Watch {
+    fn watch(&self, chain: Chain, ok: impl Fn(View) -> bool + Send + Sync + 'static) -> Watch {
         let router = self.router.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
