@@ -5,10 +5,10 @@
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import signal
-from pathlib import Path
 from typing import Any
 
 import uvloop
@@ -38,15 +38,37 @@ def parse_args() -> argparse.Namespace:
             "topic per source."
         ),
     )
-    parser.add_argument(
-        "--guard-copy-config",
-        type=Path,
-        help=(
-            "JSON file that describes a KVCR Guard's residency feed. The process then "
-            "publishes the blocks of that Guard and hosts no slots."
-        ),
+    guard_options = parser.add_argument_group(
+        "KVCR Guard",
+        "Publish the blocks of one KVCR Guard and host no slots. "
+        "These options require each other.",
     )
-    return parser.parse_args()
+    guard_options.add_argument(
+        "--guard-address",
+        help="tcp://host:port where the Guard publishes the list of its blocks",
+    )
+    guard_options.add_argument(
+        "--guard-kv-state-endpoint",
+        help="The workers' endpoint, as namespace/component/endpoint",
+    )
+    guard_options.add_argument(
+        "--guard-owner-id", help="The Guard's own cache owner ID"
+    )
+    guard_options.add_argument(
+        "--guard-block-size", type=int, help="The workers' tokens per KV block"
+    )
+    args = parser.parse_args()
+    guard = {
+        "address": args.guard_address,
+        "kv_state_endpoint": args.guard_kv_state_endpoint,
+        "owner_id": args.guard_owner_id,
+        "block_size": args.guard_block_size,
+    }
+    given = [value is not None for value in guard.values()]
+    if any(given) and not all(given):
+        parser.error("the --guard-* options require each other")
+    args.guard = guard if all(given) else None
+    return args
 
 
 class HostDiagnostics:
@@ -62,7 +84,9 @@ class HostDiagnostics:
         yield status
 
 
-async def run_guard(runtime: DistributedRuntime, namespace: str, config: Path) -> None:
+async def run_guard(
+    runtime: DistributedRuntime, namespace: str, config: dict[str, Any]
+) -> None:
     loop = asyncio.get_running_loop()
     signals = (signal.SIGTERM, signal.SIGINT)
     for sig in signals:
@@ -70,7 +94,7 @@ async def run_guard(runtime: DistributedRuntime, namespace: str, config: Path) -
     try:
         # Returns once the runtime shuts down and the Guard's blocks are withdrawn.
         await KvStateAgentHost.run_guard(
-            runtime.endpoint(f"{namespace}.kv_state_agent.guard"), config.read_text()
+            runtime.endpoint(f"{namespace}.kv_state_agent.guard"), json.dumps(config)
         )
     finally:
         for sig in signals:
@@ -86,8 +110,8 @@ async def worker(runtime: DistributedRuntime) -> None:
         raise ValueError("--slots-per-socket must be greater than zero")
 
     namespace = os.environ.get("DYN_NAMESPACE", "dynamo")
-    if args.guard_copy_config is not None:
-        await run_guard(runtime, namespace, args.guard_copy_config)
+    if args.guard is not None:
+        await run_guard(runtime, namespace, args.guard)
         return
     host = KvStateAgentHost(
         runtime.endpoint(f"{namespace}.kv_state_agent.control"),

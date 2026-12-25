@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import itertools
+import json
 import os
 import signal
 import sys
@@ -116,9 +118,7 @@ async def running_worker(request, monkeypatch) -> AsyncIterator[_Worker]:
             monkeypatch.setattr(
                 state_main,
                 "parse_args",
-                lambda: argparse.Namespace(
-                    max_slots=8, slots_per_socket=1, guard_copy_config=None
-                ),
+                lambda: argparse.Namespace(max_slots=8, slots_per_socket=1, guard=None),
             )
             runtime = _Runtime(endpoint_count=1)
             entrypoint = state_main.worker.__wrapped__
@@ -191,9 +191,7 @@ async def test_component_preserves_native_termination(running_worker: _Worker) -
     assert running_worker.host.shutdowns == 1
 
 
-async def test_guard_mode_stops_on_signal(monkeypatch, tmp_path) -> None:
-    config = tmp_path / "guard.json"
-    config.write_text("{}")
+async def test_guard_mode_stops_on_signal(monkeypatch) -> None:
     runtime = _Runtime(endpoint_count=0)
     stopped = asyncio.Event()
     monkeypatch.setattr(runtime, "shutdown", stopped.set)
@@ -201,12 +199,22 @@ async def test_guard_mode_stops_on_signal(monkeypatch, tmp_path) -> None:
     class Host:
         @staticmethod
         async def run_guard(endpoint, config_json) -> None:
-            assert config_json == "{}"
+            assert json.loads(config_json) == {
+                "address": "tcp://guard:7001",
+                "kv_state_endpoint": "dynamo/backend/generate",
+                "owner_id": "owner",
+                "block_size": 64,
+            }
             os.kill(os.getpid(), signal.SIGTERM)
             await stopped.wait()
 
     monkeypatch.setattr(state_main, "KvStateAgentHost", Host)
-    monkeypatch.setattr(
-        sys, "argv", ["kv_state_agent", "--guard-copy-config", str(config)]
-    )
+    options = {
+        "--guard-address": "tcp://guard:7001",
+        "--guard-kv-state-endpoint": "dynamo/backend/generate",
+        "--guard-owner-id": "owner",
+        "--guard-block-size": "64",
+    }
+    argv = ["kv_state_agent", *itertools.chain(*options.items())]
+    monkeypatch.setattr(sys, "argv", argv)
     await asyncio.wait_for(state_main.worker.__wrapped__(runtime), timeout=2)

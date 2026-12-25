@@ -1,46 +1,48 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Publishes the blocks a KVCR Guard lists in its residency feed as a standalone cache owner.
+//! Publishes the blocks a KVCR Guard lists as a standalone cache owner.
 //!
-//! The feed is a file that the Guard replaces about once a second with the full list of blocks it
-//! can serve. Its modification time is the Guard's heartbeat.
+//! The Guard binds a ZMQ PUB socket and sends the full list of blocks it can serve once a second,
+//! changed or not. Each message replaces the one before it and is the Guard's heartbeat.
 
-use std::{
-    future::Future,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{future::Future, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use dynamo_kv_events::event::RouterEvent;
+use dynamo_kv_events::event::{KvCacheEventData, KvCacheRemoveData, RouterEvent};
 use dynamo_kv_hashing::ExternalSequenceBlockHash as BlockHash;
 use dynamo_kv_indexer::host::RouterHintSourceMetadata;
 use dynamo_router_protocol::{identity::CacheOwnerId, worker_type::WorkerType};
 use dynamo_runtime::{
-    component::Endpoint, protocols::EndpointId, traits::DistributedRuntimeProvider,
-    transports::event_plane::EventSubscriber,
+    component::Endpoint,
+    protocols::EndpointId,
+    traits::DistributedRuntimeProvider,
+    transports::{event_plane::EventSubscriber, zmq::sockets::connect_sub_socket},
 };
 use dynamo_state_sync::membership::kv_state_agent::{
     KV_STATE_EVENT_TOPIC_V2, RouterHintAdvertisement,
 };
+use futures::StreamExt;
 use serde::Deserialize;
 use tokio::{
-    fs::File,
-    io::AsyncReadExt,
-    time::{Instant, MissedTickBehavior},
+    sync::watch,
+    time::{Instant, sleep, timeout_at},
 };
 
-use crate::{KvStateAgentSlotConfig, guard_join::GuardJoin, state_agent::StandaloneCacheOwner};
+use crate::{
+    KvStateAgentSlotConfig,
+    guard_join::{BlockCounts, GuardJoin},
+    state_agent::StandaloneCacheOwner,
+};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Time without a valid list after which the Guard's blocks are withdrawn.
+const MAX_SILENCE: Duration = Duration::from_secs(3);
 
-/// Age at which a feed no longer describes a running Guard.
-const MAX_CUT_AGE: Duration = Duration::from_secs(3);
+/// Longest time a published cache owner sends no event.
+const MAX_IDLE: Duration = Duration::from_secs(5);
 
-/// A read of the feed that takes this long has stalled. It keeps its blocking thread until the
-/// filesystem returns; the pool is capped.
-const READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// Pause after a failed connection or subscription.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// A state source has a rank, but no engine rank backs a Guard. Any value works, as long as the
 /// source and its events agree.
@@ -50,8 +52,8 @@ pub(crate) const RANK: u32 = 0;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuardProducerConfig {
-    /// The Guard's residency feed file.
-    copy_feed: PathBuf,
+    /// Where the Guard publishes its list, as `tcp://host:port`.
+    address: String,
     /// The workers' endpoint, as `namespace/component/endpoint`.
     kv_state_endpoint: String,
     /// The Guard's own cache owner ID, in the same indexer domain as the workers' IDs.
@@ -60,85 +62,117 @@ pub struct GuardProducerConfig {
     block_size: u32,
 }
 
-/// One version of the feed.
-#[derive(Deserialize)]
-struct CopyCut {
+/// One message of the Guard: a MessagePack map in a single frame.
+#[derive(Clone, Deserialize)]
+struct GuardList {
     guard_endpoint: String,
     guard_incarnation: String,
     complete_native_ids: Vec<BlockHash>,
-    /// When the Guard's heartbeat for this list runs out.
-    #[serde(skip, default = "Instant::now")]
-    expires: Instant,
 }
 
-async fn read_cut(path: &Path) -> Result<CopyCut> {
-    let read = tokio::time::timeout(READ_TIMEOUT, read_feed(path));
-    read.await.context("the read stalled")?
+/// The Guard's newest list, or `None` while the Guard is silent.
+type Feed = watch::Receiver<Option<GuardList>>;
+
+/// Keep `newest` at the last list that the Guard at `address` sent.
+async fn receive(address: &str, max_silence: Duration, newest: watch::Sender<Option<GuardList>>) {
+    loop {
+        // Connect again after each silence. A SUB socket sends nothing, so it does not notice that
+        // its peer's host is gone, and would not hear a Guard that comes back at the same address.
+        // The old socket's unread lists go with it: they say nothing about the Guard now.
+        let result = receive_until_silent(address, max_silence, &newest).await;
+        newest.send_replace(None);
+        if let Err(error) = result {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                address,
+                "Cannot listen to the KVCR Guard; retrying"
+            );
+            sleep(RETRY_DELAY).await;
+        }
+    }
 }
 
-async fn read_feed(path: &Path) -> Result<CopyCut> {
-    let mut file = File::open(path).await?;
-    let modified = file.metadata().await?.modified()?;
-    let age = modified.elapsed().ok().filter(|age| *age < MAX_CUT_AGE);
-    let expires = Instant::now() + (MAX_CUT_AGE - age.context("the file is stale")?);
-    let mut data = Vec::new();
-    file.read_to_end(&mut data).await?;
-    Ok(CopyCut {
-        expires,
-        ..serde_json::from_slice(&data)?
-    })
+async fn receive_until_silent(
+    address: &str,
+    max_silence: Duration,
+    newest: &watch::Sender<Option<GuardList>>,
+) -> Result<()> {
+    let mut socket = connect_sub_socket(address, None).await?;
+    let mut expiry = Instant::now() + max_silence;
+    while let Ok(message) = timeout_at(expiry, socket.next()).await {
+        let message = message.context("the socket closed")??;
+        // A message that was already waiting is returned even after the expiry.
+        if Instant::now() >= expiry {
+            break;
+        }
+        match rmp_serde::from_slice(&message[0]) {
+            Ok(list) if message.len() == 1 => {
+                newest.send_replace(Some(list));
+                expiry = Instant::now() + max_silence;
+            }
+            result => tracing::warn!(
+                error = ?result.err(),
+                frames = message.len(),
+                address,
+                "Skipping unreadable KVCR Guard list"
+            ),
+        }
+    }
+    Ok(())
 }
 
-/// Publish `events` in order, none of them once their list has expired, unless the feed is still
-/// fresh and still describes `guard`. Its list may have changed; the next pass publishes that.
-async fn publish_until<F: Future<Output = Result<()>>>(
-    copy_feed: &Path,
+/// Publish `events` in order while `feed` still describes `guard`. The Guard's blocks may have
+/// changed meanwhile; the next pass publishes that.
+async fn publish_while_current<F: Future<Output = Result<()>>>(
+    feed: &Feed,
     guard: &(String, String),
-    mut expires: Instant,
     events: Vec<RouterEvent>,
     mut publish: impl FnMut(RouterEvent) -> F,
 ) -> Result<()> {
     for event in events {
-        if Instant::now() >= expires {
-            let cut = read_cut(copy_feed).await.context("the file became stale")?;
-            ensure!(Instant::now() < cut.expires, "the file became stale");
-            ensure!(
-                cut.guard_endpoint == guard.0 && cut.guard_incarnation == guard.1,
-                "the Guard changed"
-            );
-            expires = cut.expires;
-        }
+        let current = feed.borrow().as_ref().is_some_and(|list| {
+            list.guard_endpoint == guard.0 && list.guard_incarnation == guard.1
+        });
+        ensure!(current, "the Guard went silent or changed");
         publish(event).await?;
     }
     Ok(())
 }
 
-/// Publish the blocks of the Guard's feed until the runtime shuts down.
+/// Publish the Guard's blocks until the runtime shuts down.
 ///
-/// `endpoint` hosts the Guard's state source. The blocks are withdrawn while the feed is missing
-/// or stale, and on return.
+/// `endpoint` hosts the Guard's state source. The blocks are withdrawn while the Guard is silent,
+/// and on return. Only an invalid `config` or a failed last withdrawal is an error; other failures
+/// are retried.
 pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig) -> Result<()> {
     // Holds runtime teardown until the blocks are withdrawn.
     let _withdrawal = endpoint.drt().register_graceful_task();
     let shutdown = endpoint.drt().runtime().shutdown_started_token();
+    let address = config.address.clone();
     let mut producer = GuardProducer::new(endpoint, config)?;
-    let result = tokio::select! {
+    let (newest, mut feed) = watch::channel(None);
+    // Receiving goes on while a long list is published.
+    tokio::select! {
         biased;
-        _ = shutdown.cancelled() => Ok(()),
-        result = producer.run() => result,
-    };
-    result.and(producer.withdraw().await)
+        _ = shutdown.cancelled() => {}
+        _ = receive(&address, MAX_SILENCE, newest) => {}
+        _ = producer.run(&mut feed) => {}
+    }
+    producer.withdraw().await
 }
 
 struct GuardProducer {
     endpoint: Endpoint,
     kv_state_endpoint: EndpointId,
-    copy_feed: PathBuf,
     owner_id: CacheOwnerId,
     block_size: u32,
     join: GuardJoin,
     /// The published cache owner, with the endpoint and incarnation of the Guard it describes.
     published: Option<(StandaloneCacheOwner, (String, String))>,
+    /// When the published cache owner last sent an event.
+    last_event: Instant,
+    /// The block counts logged last.
+    logged: Option<BlockCounts>,
 }
 
 impl GuardProducer {
@@ -153,15 +187,33 @@ impl GuardProducer {
         Ok(Self {
             endpoint,
             kv_state_endpoint,
-            copy_feed: config.copy_feed,
             owner_id,
             block_size: config.block_size,
             join: GuardJoin::new(owner_id),
             published: None,
+            last_event: Instant::now(),
+            logged: None,
         })
     }
 
-    async fn run(&mut self) -> Result<()> {
+    /// Follow the workers and the Guard, and start over after a failure. The join is kept: workers
+    /// do not repeat what they said about the blocks it knows.
+    async fn run(&mut self, feed: &mut Feed) {
+        loop {
+            if let Err(error) = self.follow(feed).await {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Withdrawing KVCR Guard blocks until the workers' KV events can be followed"
+                );
+            }
+            if let Err(error) = self.withdraw().await {
+                tracing::warn!(error = %format!("{error:#}"), "Failed to withdraw KVCR Guard blocks");
+            }
+            sleep(RETRY_DELAY).await;
+        }
+    }
+
+    async fn follow(&mut self, feed: &mut Feed) -> Result<()> {
         let mut worker_events = EventSubscriber::for_endpoint_id(
             self.endpoint.drt(),
             &self.kv_state_endpoint,
@@ -169,8 +221,9 @@ impl GuardProducer {
         )
         .await?
         .typed::<Vec<RouterEvent>>();
-        let mut poll = tokio::time::interval(POLL_INTERVAL);
-        poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Wait for the next list. A subscription that fails right away would otherwise publish and
+        // withdraw the blocks on every retry.
+        feed.mark_unchanged();
         let mut failing = false;
         loop {
             tokio::select! {
@@ -184,14 +237,14 @@ impl GuardProducer {
                         Err(error) => tracing::warn!(%error, "Skipping unreadable KV events"),
                     }
                 }
-                _ = poll.tick() => {
-                    let result = self.publish_feed().await;
+                changed = feed.changed() => {
+                    changed?;
+                    let result = self.publish_list(feed).await;
                     if let Err(error) = &result {
                         if !failing {
                             tracing::warn!(
                                 error = %format!("{error:#}"),
-                                feed = %self.copy_feed.display(),
-                                "Not publishing KVCR Guard blocks until its feed can be published"
+                                "Not publishing KVCR Guard blocks until its list can be published"
                             );
                         }
                         self.withdraw().await?;
@@ -202,19 +255,15 @@ impl GuardProducer {
         }
     }
 
-    /// Bring the published cache owner to the feed's current list.
-    async fn publish_feed(&mut self) -> Result<()> {
-        let cut = read_cut(&self.copy_feed).await?;
-        self.publish_cut(cut).await
-    }
-
-    async fn publish_cut(&mut self, cut: CopyCut) -> Result<()> {
-        let guard = (cut.guard_endpoint, cut.guard_incarnation);
+    /// Bring the published cache owner to the Guard's newest list.
+    async fn publish_list(&mut self, feed: &Feed) -> Result<()> {
+        let list = feed.borrow().clone().context("the Guard is silent")?;
+        let guard = (list.guard_endpoint, list.guard_incarnation);
         if matches!(&self.published, Some((_, current)) if *current != guard) {
             self.withdraw().await?;
         }
         // Run this for an unchanged list too: workers may have described more of its blocks.
-        let events = self.join.update(&cut.complete_native_ids);
+        let mut events = self.join.update(&list.complete_native_ids);
         if self.published.is_none() && !events.is_empty() {
             let hint_source = RouterHintSourceMetadata {
                 source_control_endpoint: guard.0.clone(),
@@ -235,20 +284,42 @@ impl GuardProducer {
             self.published = Some((owner, guard));
         }
         if let Some((owner, guard)) = &self.published {
-            let publish = |event| owner.publish(event);
-            publish_until(&self.copy_feed, guard, cut.expires, events, publish).await?;
+            // A router that missed this owner's last event notices only at the next one, and then
+            // takes a new snapshot. So send an event that changes nothing.
+            if events.is_empty() && self.last_event.elapsed() >= MAX_IDLE {
+                let nothing = KvCacheRemoveData {
+                    block_hashes: Vec::new(),
+                };
+                events.push(self.join.event(KvCacheEventData::Removed(nothing), None));
+            }
+            if !events.is_empty() {
+                let publish = |event| owner.publish(event);
+                publish_while_current(feed, guard, events, publish).await?;
+                self.last_event = Instant::now();
+            }
+        }
+        let counts = self.join.counts();
+        if self.logged != Some(counts) {
+            let BlockCounts {
+                listed,
+                published,
+                unknown,
+            } = counts;
+            tracing::info!(listed, published, unknown, "KVCR Guard blocks");
+            self.logged = Some(counts);
         }
         Ok(())
     }
 
     /// Stop the cache owner, which withdraws all its blocks from routers at once.
     async fn withdraw(&mut self) -> Result<()> {
+        // The next owner starts from the full list, even for the same Guard.
+        self.join.clear_published();
+        self.logged = None;
         if let Some((owner, _)) = &self.published {
             owner.shutdown().await?;
             self.published = None;
         }
-        // The next owner starts from the full list, even for the same Guard.
-        self.join.clear_published();
         Ok(())
     }
 }
@@ -257,43 +328,135 @@ impl GuardProducer {
 mod tests {
     use super::*;
     use dynamo_kv_events::{
-        event::{KvCacheEvent, KvCacheEventData, KvCacheStoreData, KvCacheStoredBlockData},
+        event::{KvCacheEvent, KvCacheStoreData, KvCacheStoredBlockData},
         residency::StorageTier,
     };
     use dynamo_kv_hashing::LocalBlockHash;
-    use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
-    use std::time::SystemTime;
+    use dynamo_runtime::{
+        DistributedRuntime, Runtime,
+        discovery::{DiscoveryQuery, EventSourceQuery},
+        distributed::{DiscoveryBackend, DistributedConfig},
+        storage::kv,
+        transports::zmq::sockets::{SharedPubSocket, bind_pub_socket, send_multipart},
+    };
+    use std::sync::Arc;
+    use tokio::time::timeout;
+
+    /// A short stand-in for `MAX_SILENCE`. The test Guards send much more often.
+    const SILENCE: Duration = Duration::from_millis(400);
+    const SEND_INTERVAL: Duration = Duration::from_millis(20);
+
+    /// A list as KVCR's `msgspec.msgpack.encode` writes it, with the largest and smallest ID.
+    const MSGSPEC_LIST: &[u8] = b"\x83\xaeguard_endpoint\xb0tcp://guard:9000\
+        \xb1guard_incarnation\xa11\xb3complete_native_ids\
+        \x92\xcf\xff\xff\xff\xff\xff\xff\xff\xff\x00";
+
+    #[test]
+    fn reads_a_list_that_msgspec_encoded() -> Result<()> {
+        let list: GuardList = rmp_serde::from_slice(MSGSPEC_LIST)?;
+        assert_eq!(list.guard_endpoint, "tcp://guard:9000");
+        assert_eq!(list.guard_incarnation, "1");
+        assert_eq!(
+            list.complete_native_ids,
+            [BlockHash(u64::MAX), BlockHash(0)]
+        );
+        Ok(())
+    }
+
+    fn message(incarnation: &str, ids: &[u64]) -> Vec<u8> {
+        rmp_serde::to_vec(&serde_json::json!({
+            "guard_endpoint": "tcp://guard:9000",
+            "guard_incarnation": incarnation,
+            "complete_native_ids": ids,
+        }))
+        .unwrap()
+    }
+
+    fn free_address() -> Result<String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        Ok(format!("tcp://{}", listener.local_addr()?))
+    }
+
+    /// Send `frames` over and over until `done`.
+    async fn send_until(
+        guard: &SharedPubSocket,
+        frames: &[Vec<u8>],
+        mut done: impl FnMut() -> bool,
+    ) {
+        while !done() {
+            send_multipart(guard, frames.to_vec()).await.unwrap();
+            sleep(SEND_INTERVAL).await;
+        }
+    }
+
+    fn incarnation(feed: &Feed) -> Option<String> {
+        feed.borrow()
+            .as_ref()
+            .map(|list| list.guard_incarnation.clone())
+    }
 
     #[tokio::test]
-    async fn reads_only_a_fresh_feed() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("feed.json");
-        assert!(read_cut(&path).await.is_err());
+    async fn only_valid_lists_keep_a_guard_alive() -> Result<()> {
+        let address = free_address()?;
+        let guard = bind_pub_socket(&address).await?;
+        let (newest, feed) = watch::channel(None);
+        let guard_sends = async {
+            let hears = |name: &'static str| {
+                let feed = feed.clone();
+                move || incarnation(&feed).as_deref() == Some(name)
+            };
+            send_until(&guard, &[message("1", &[1])], hears("1")).await;
+            let heard = Instant::now();
+            while feed.borrow().is_some() {
+                send_multipart(&guard, vec![b"not a list".to_vec()])
+                    .await
+                    .unwrap();
+                send_multipart(&guard, vec![message("1", &[]), Vec::new()])
+                    .await
+                    .unwrap();
+                sleep(SEND_INTERVAL).await;
+            }
+            let silent = heard.elapsed();
+            assert!(silent > SILENCE / 2 && silent < SILENCE * 2, "{silent:?}");
 
-        std::fs::write(
-            &path,
-            r#"{"guard_endpoint": "tcp://guard:9000", "guard_incarnation": "1",
-                "complete_native_ids": [18446744073709551615, 1]}"#,
-        )?;
-        let cut = read_cut(&path).await?;
-        assert_eq!(cut.guard_endpoint, "tcp://guard:9000");
-        assert_eq!(cut.guard_incarnation, "1");
-        assert_eq!(cut.complete_native_ids, [BlockHash(u64::MAX), BlockHash(1)]);
-
-        let set_age = |age| {
-            std::fs::File::options()
-                .write(true)
-                .open(&path)?
-                .set_modified(SystemTime::now() - age)
+            // The next valid list counts again, and a new Guard replaces the old one at once.
+            send_until(&guard, &[message("1", &[1])], hears("1")).await;
+            let heard = Instant::now();
+            send_until(&guard, &[message("2", &[])], hears("2")).await;
+            assert!(heard.elapsed() < SILENCE);
         };
-        // A list expires when its file, not its read, is MAX_CUT_AGE old.
-        set_age(Duration::from_secs(2))?;
-        let cut = read_cut(&path).await?;
-        assert!(cut.expires <= Instant::now() + Duration::from_secs(1));
+        tokio::select! {
+            _ = receive(&address, SILENCE, newest) => unreachable!(),
+            result = timeout(SILENCE * 20, guard_sends) => Ok(result?),
+        }
+    }
 
-        set_age(MAX_CUT_AGE)?;
-        assert!(read_cut(&path).await.is_err());
+    #[tokio::test]
+    async fn a_list_that_waited_past_the_expiry_is_not_fresh() -> Result<()> {
+        let address = free_address()?;
+        let guard = bind_pub_socket(&address).await?;
+        let (newest, feed) = watch::channel(None);
+        let mut receive = std::pin::pin!(receive(&address, SILENCE, newest));
+        while feed.borrow().is_none() {
+            send_multipart(&guard, vec![message("1", &[1])]).await?;
+            let _ = timeout(SEND_INTERVAL, &mut receive).await;
+        }
+
+        // The listener is stalled while the Guard sends one more list and dies.
+        send_multipart(&guard, vec![message("1", &[1])]).await?;
+        sleep(SILENCE * 2).await;
+        let _ = timeout(SEND_INTERVAL, &mut receive).await;
+        assert!(feed.borrow().is_none());
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unusable_address_is_retried_after_a_pause() {
+        let (newest, feed) = watch::channel(None);
+        // A retry without a pause would never let the clock advance.
+        let retries = receive("tcp://::1:5555", MAX_SILENCE, newest);
+        assert!(timeout(RETRY_DELAY * 60, retries).await.is_err());
+        assert!(feed.borrow().is_none());
     }
 
     /// A Stored event of block `id` from the cache owner `owner`.
@@ -318,11 +481,13 @@ mod tests {
         format!("{0:032x}:{0:032x}/{0:016x}/{slot:032x}", 1)
     }
 
-    #[tokio::test]
-    async fn publishes_nothing_of_a_list_that_expired_during_owner_startup() -> Result<()> {
-        let drt =
-            DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
-                .await?;
+    /// A producer that has heard a worker store block 1.
+    async fn producer(address: &str, discovery: kv::Selector) -> Result<GuardProducer> {
+        let config = DistributedConfig {
+            discovery_backend: DiscoveryBackend::KvStore(discovery),
+            ..DistributedConfig::process_local()
+        };
+        let drt = DistributedRuntime::new(Runtime::from_current()?, config).await?;
         let endpoint = drt
             .namespace("guard")?
             .component("guard")?
@@ -330,144 +495,129 @@ mod tests {
         let mut producer = GuardProducer::new(
             endpoint,
             GuardProducerConfig {
-                copy_feed: PathBuf::new(),
+                address: address.to_string(),
                 kv_state_endpoint: "guard/worker/generate".to_string(),
                 owner_id: owner(2),
                 block_size: 4,
             },
         )?;
         producer.join.observe(&store(owner(1).parse()?, 1));
+        Ok(producer)
+    }
 
-        // Fresh when it was read, expired by the time its owner has started.
-        let cut = CopyCut {
-            guard_endpoint: "tcp://guard:9000".to_string(),
-            guard_incarnation: "1".to_string(),
-            complete_native_ids: vec![BlockHash(1)],
-            expires: Instant::now(),
+    /// Run `producer` against the Guard at `address` while `script` runs.
+    async fn run_with(
+        producer: &mut GuardProducer,
+        address: &str,
+        script: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let (newest, mut feed) = watch::channel(None);
+        tokio::select! {
+            _ = receive(address, SILENCE, newest) => unreachable!(),
+            _ = producer.run(&mut feed) => unreachable!(),
+            result = timeout(Duration::from_secs(20), script) => Ok(result?),
+        }
+    }
+
+    /// Send `list` until routers can (`published`) or can no longer find the Guard's cache owner.
+    async fn send_until_published(
+        guard: &SharedPubSocket,
+        endpoint: &Endpoint,
+        list: Vec<u8>,
+        published: bool,
+    ) {
+        let discovery = endpoint.drt().discovery();
+        loop {
+            let query = DiscoveryQuery::EventSources(EventSourceQuery::all());
+            if discovery.list(query).await.unwrap().is_empty() != published {
+                return;
+            }
+            send_multipart(guard, vec![list.clone()]).await.unwrap();
+            sleep(SEND_INTERVAL).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_starts_late_is_published_soon_and_logged_on_change() -> Result<()> {
+        let log = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Arc::new(log.reopen()?))
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let logged = |line: &str| {
+            let log = std::fs::read_to_string(log.path()).unwrap();
+            log.matches(line).count()
         };
-        let error = producer.publish_cut(cut).await.unwrap_err();
-        assert_eq!(error.to_string(), "the file became stale");
-        assert!(producer.published.is_some());
+
+        let address = free_address()?;
+        let mut producer = producer(&address, kv::Selector::Memory).await?;
+        let endpoint = producer.endpoint.clone();
+        run_with(&mut producer, &address, async {
+            // The listener connects again and again meanwhile.
+            sleep(SILENCE * 6).await;
+            let guard = bind_pub_socket(&address).await.unwrap();
+            let bound = Instant::now();
+            let list = message("1", &[1, 2]);
+            send_until_published(&guard, &endpoint, list.clone(), true).await;
+            assert!(bound.elapsed() < SILENCE * 3, "{:?}", bound.elapsed());
+
+            // Unchanged lists are logged once.
+            let until = Instant::now() + SEND_INTERVAL * 10;
+            send_until(&guard, &[list], || Instant::now() >= until).await;
+            assert_eq!(logged("listed=2 published=1 unknown=1"), 1);
+            send_until(&guard, &[message("1", &[2])], || {
+                logged("listed=1 published=0 unknown=1") == 1
+            })
+            .await;
+        })
+        .await?;
         producer.withdraw().await
     }
 
-    #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn gives_up_on_a_stalled_read() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("feed.json");
-        // Opening a FIFO with no writer blocks, as a read of a hung filesystem does.
-        let mkfifo = std::process::Command::new("mkfifo").arg(&path).status()?;
-        assert!(mkfifo.success());
+    #[tokio::test]
+    async fn a_failed_discovery_watch_keeps_what_workers_said() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let address = free_address()?;
+        let selector = kv::Selector::File(directory.path().into());
+        let mut producer = producer(&address, selector).await?;
+        let endpoint = producer.endpoint.clone();
+        let guard = bind_pub_socket(&address).await?;
+        let publish =
+            |published| send_until_published(&guard, &endpoint, message("1", &[1]), published);
+        run_with(&mut producer, &address, publish(true)).await?;
 
-        // A paused clock does not advance by itself while a blocking task runs.
-        let read = tokio::time::timeout(MAX_CUT_AGE, read_cut(&path));
-        let (read, ()) = tokio::join!(read, tokio::time::advance(MAX_CUT_AGE));
-        // Release the thread before asserting: the test runtime waits for it on drop.
-        drop(std::fs::File::options().write(true).open(&path)?);
-
-        let error = read.expect("the read was not bounded").err();
-        assert_eq!(error.unwrap().to_string(), "the read stalled");
-        Ok(())
-    }
-
-    fn guard() -> (String, String) {
-        ("tcp://guard:9000".to_string(), "1".to_string())
-    }
-
-    fn write_feed(path: &Path, incarnation: &str, ids: &[u64]) {
-        let feed = serde_json::json!({
-            "guard_endpoint": guard().0, "guard_incarnation": incarnation,
-            "complete_native_ids": ids,
-        });
-        std::fs::write(path, feed.to_string()).unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stops_publishing_when_the_list_expires_partway() {
-        let events = vec![
-            store(owner(2).parse().unwrap(), 1),
-            store(owner(2).parse().unwrap(), 2),
-        ];
-        let mut sent = 0;
-        let publish = |_| {
-            sent += 1;
-            async {
-                tokio::time::advance(MAX_CUT_AGE).await;
-                Ok(())
-            }
-        };
-        let expires = Instant::now() + MAX_CUT_AGE;
-        let result = publish_until(Path::new(""), &guard(), expires, events, publish).await;
-        assert!(result.is_err());
-        assert_eq!(sent, 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn long_batch_continues_while_the_feed_is_fresh() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("feed.json");
-        let mut join = GuardJoin::new(owner(2).parse()?);
-        let ids = [1, 2, 3, 4, 5];
-        for id in ids {
-            join.observe(&store(owner(1).parse()?, id));
-        }
-        write_feed(&path, "1", &ids);
-        let cut = read_cut(&path).await?;
-        let events = join.update(&cut.complete_native_ids);
-
-        // The batch takes over three lifetimes, and the Guard drops block 5 meanwhile.
-        let mut sent = 0;
-        publish_until(&path, &guard(), cut.expires, events, |_| {
-            sent += 1;
-            write_feed(&path, "1", &ids[..4]);
-            async {
-                tokio::time::advance(Duration::from_secs(2)).await;
-                Ok(())
-            }
+        // Follow the workers again, now without the bucket that the subscription watches.
+        let bucket = directory.path().join("v1/event_channels");
+        let away = directory.path().join("away");
+        std::fs::rename(&bucket, &away)?;
+        run_with(&mut producer, &address, async {
+            publish(false).await;
+            std::fs::rename(&away, &bucket).unwrap();
+            // No worker stores block 1 again.
+            publish(true).await;
         })
         .await?;
-        assert_eq!(sent, 5);
-
-        let removed = join.update(&read_cut(&path).await?.complete_native_ids);
-        assert_eq!(removed.len(), 1);
-        assert!(matches!(
-            &removed[0].event.data,
-            KvCacheEventData::Removed(data) if data.block_hashes == [BlockHash(5)]
-        ));
-        Ok(())
+        producer.withdraw().await
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn long_batch_stops_when_the_feed_goes_stale_or_the_guard_changes() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("feed.json");
-        for (incarnation, age, expected) in [
-            ("1", MAX_CUT_AGE, "the file became stale"),
-            ("2", Duration::ZERO, "the Guard changed"),
-        ] {
-            write_feed(&path, "1", &[1]);
-            let cut = read_cut(&path).await?;
-            let events = vec![store(owner(2).parse()?, 1); 5];
-            // The feed is as before for the first renewal, and not for the second.
+    #[tokio::test]
+    async fn a_long_publication_stops_when_the_guard_goes_silent_or_changes() -> Result<()> {
+        let list =
+            |incarnation, ids| Some(rmp_serde::from_slice(&message(incarnation, ids)).unwrap());
+        let guard = ("tcp://guard:9000".to_string(), "1".to_string());
+        let events = vec![store(owner(2).parse()?, 1); 3];
+        // What the Guard's list is during the first publish, and how many events are published.
+        for (newer, expected) in [(list("1", &[2]), 3), (list("2", &[1]), 1), (None, 1)] {
+            let (newest, feed) = watch::channel(list("1", &[1]));
             let mut sent = 0;
-            let publish = |_| {
+            let result = publish_while_current(&feed, &guard, events.clone(), |_| {
                 sent += 1;
-                if sent == 3 {
-                    write_feed(&path, incarnation, &[1]);
-                    let file = std::fs::File::options().write(true).open(&path).unwrap();
-                    file.set_modified(SystemTime::now() - age).unwrap();
-                }
-                async {
-                    tokio::time::advance(Duration::from_secs(2)).await;
-                    Ok(())
-                }
-            };
-            let error = publish_until(&path, &guard(), cut.expires, events, publish)
-                .await
-                .unwrap_err();
-            assert_eq!(error.to_string(), expected);
-            assert_eq!(sent, 4);
+                newest.send_replace(newer.clone());
+                async { Ok(()) }
+            })
+            .await;
+            assert_eq!((result.is_ok(), sent), (expected == 3, expected));
         }
         Ok(())
     }

@@ -169,48 +169,46 @@ Stop the worker from [Start a Worker](#start-a-worker) first: the Guard worker b
 ## Hint Blocks Held by a Capacity-Only Guard
 
 > [!NOTE]
-> **Experimental.** Needs a KVCR build whose Guard service has the `--residency-copy-feed-path` option.
+> **Experimental.** Needs a KVCR build whose Guard service has the `--residency-port` option.
 
-A [capacity-only Guard](https://github.com/ai-dynamo/kvcr/blob/main/docs/dev-guide.md) has no worker, so no engine reports its blocks. It lists them in a file instead, its residency feed. A second `dynamo.kv_state_agent` process reads that file and publishes the blocks as a cache owner of their own, so the router can name the Guard in fetch hints. It never routes requests to the Guard.
+A [capacity-only Guard](https://github.com/ai-dynamo/kvcr/blob/main/docs/dev-guide.md) has no worker, so no engine reports its blocks. Instead, it sends the list of its blocks to a port once a second. A second `dynamo.kv_state_agent` process listens there and publishes the blocks as a cache owner of their own, so the router can name the Guard in fetch hints. It never routes requests to the Guard.
 
-Dynamo does not fill the Guard. Whatever sends it blocks (KVCR `kv.prefetch` or `kv.move`) must be configured with the address set by the Guard's `--control-advertise-host` and `--control-port`. Do not read that address from the feed: the file does not exist until the Guard accepts its first blocks.
+Dynamo does not fill the Guard. Whatever sends it blocks (KVCR `kv.prefetch` or `kv.move`) must be configured with the address set by the Guard's `--control-advertise-host` and `--control-port`. Do not wait for that address in the list: the Guard sends nothing until it accepts its first blocks.
 
 Before you start:
 
-- Upgrade every router first. An older router ignores the Guard, and briefly drops its other cache owners each time a Guard starts or stops. It does the same when a Guard's process withdraws its blocks and publishes them again, after a feed stall of over 3 seconds or a failed publish.
+- Upgrade every router first. An older router ignores the Guard, and briefly drops its other cache owners each time a Guard starts or stops. It does the same when a Guard's process withdraws its blocks and publishes them again, after 3 seconds without a list or a failed publish.
 - Run aggregated workers that use the [KV state agent](kvcr.md#the-kv-state-agent). The router sends hints only between workers of the same type, and the Guard counts as aggregated.
 - Set the same compatibility digest on the Guard and on every worker.
 
-1. Start the Guard with `--residency-copy-feed-path /run/kvcr-guard/feed.json --vllm-group-count 1` on the host, or in the Pod, that will run step 3.
+1. Start the Guard with `--residency-port 7001 --vllm-group-count 1`.
 
-2. Describe the Guard in a file, here `guard.json`:
-
-   ```json
-   {
-     "copy_feed": "/run/kvcr-guard/feed.json",
-     "kv_state_endpoint": "dynamo/backend/generate",
-     "owner_id": "01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/00000000000000000000000000000100",
-     "block_size": 64
-   }
-   ```
-
-   | Field | Meaning |
-   |---|---|
-   | `copy_feed` | The file from step 1. |
-   | `kv_state_endpoint` | The workers' endpoint, as `namespace/component/endpoint`. The namespace must be this process's `DYN_NAMESPACE`. |
-   | `owner_id` | The Guard's cache owner ID. Copy a worker's `cache_owner_ids` value and change only the last segment, to one that no worker or other Guard uses. |
-   | `block_size` | The workers' `--block-size`. |
-
-3. Start one process per Guard, before the workers fill their caches. It ignores the slot options:
+2. Start one process per Guard, before the workers fill their caches. It can run on any host that reaches the Guard's port, and it can start before the Guard. It ignores the slot options:
 
    ```bash
-   python3 -m dynamo.kv_state_agent --guard-copy-config guard.json
+   python3 -m dynamo.kv_state_agent \
+     --guard-address tcp://10.0.0.5:7001 \
+     --guard-kv-state-endpoint dynamo/backend/generate \
+     --guard-owner-id 01010101010101010101010101010101:02020202020202020202020202020202/0303030303030303/00000000000000000000000000000100 \
+     --guard-block-size 64
    ```
+
+   | Option | Meaning |
+   |---|---|
+   | `--guard-address` | The Guard's host or IP address, with the port from step 1. |
+   | `--guard-kv-state-endpoint` | The workers' endpoint, as `namespace/component/endpoint`. The namespace must be this process's `DYN_NAMESPACE`. |
+   | `--guard-owner-id` | The Guard's cache owner ID. Copy a worker's `cache_owner_ids` value and change only the last segment. |
+   | `--guard-block-size` | The workers' `--block-size`. |
+
+   Every Guard and every worker needs a different cache owner ID. If two share one, the router uses neither.
+
+The process logs how many blocks the Guard listed, how many of them it published, and how many it does not know, whenever these numbers change.
 
 Limits:
 
-- The process learns what each block contains from the KV events of workers, and of other Guards' processes, and cannot replay them. After it restarts, a block gets hints again only once a worker stores it again or another Guard's process publishes it again, which needs no worker store.
-- When the feed is missing or 3 seconds old, the process withdraws all of the Guard's blocks, and publishes the full list again when the feed is fresh. Until a withdrawal reaches the router, a hint can name a block that is gone; the worker then computes it.
+- The process learns what each block contains from the KV events of workers, and of other Guards' processes. It keeps this only in memory and cannot replay the events. When it restarts, the Guard still holds its blocks, but the router gets no hints for them. A block gets hints again once a worker stores it again, or another Guard's process publishes it again.
+- After 3 seconds without a valid list, the process withdraws all of the Guard's blocks. It publishes them again when the next list arrives. Until a withdrawal reaches the router, a hint can name a block that is gone; the worker then computes it.
+- If the router misses the last change to the Guard's blocks, it can use the old state for about 6 seconds.
 - The Guard has no topology domain. A worker whose `kv_transfer_domain` is required gets no hints for it.
 
 ## Configuration Reference

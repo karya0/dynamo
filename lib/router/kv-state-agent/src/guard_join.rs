@@ -34,6 +34,15 @@ struct Descriptor {
 /// is never published.
 type Generation = HashMap<BlockHash, Option<Descriptor>>;
 
+/// How many blocks the Guard listed, how many of them are published, and how many no engine has
+/// described. The rest have conflicting metadata.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BlockCounts {
+    pub(crate) listed: usize,
+    pub(crate) published: usize,
+    pub(crate) unknown: usize,
+}
+
 /// Turns a KVCR Guard's inventory into the events its standalone cache owner publishes.
 ///
 /// Metadata lives in two generations. A row that is neither observed nor held by the Guard for a
@@ -157,6 +166,17 @@ impl GuardJoin {
         events
     }
 
+    /// Count the blocks of the last [`update`](Self::update), which left every row it found in the
+    /// current generation.
+    pub(crate) fn counts(&self) -> BlockCounts {
+        let unknown = |id: &&BlockHash| !self.current.contains_key(id);
+        BlockCounts {
+            listed: self.held.len(),
+            published: self.published.len(),
+            unknown: self.held.iter().filter(unknown).count(),
+        }
+    }
+
     /// Forget what was published, because its cache owner is gone. The next
     /// [`update`](Self::update) returns the whole inventory.
     ///
@@ -184,7 +204,11 @@ impl GuardJoin {
         self.current.get_mut(&native_id)
     }
 
-    fn event(&self, data: KvCacheEventData, mapping: Option<BlockIdMappingUpdate>) -> RouterEvent {
+    pub(crate) fn event(
+        &self,
+        data: KvCacheEventData,
+        mapping: Option<BlockIdMappingUpdate>,
+    ) -> RouterEvent {
         // The cache owner assigns the event ID. No worker is involved.
         let event = KvCacheEvent {
             event_id: 0,
@@ -330,7 +354,7 @@ mod tests {
         join.observe(&store(owner(1, 1), 0, [2]));
         assert_eq!(join.update(&[conflicting, clean]).len(), 1);
 
-        // The feed goes stale while the engines keep storing blocks.
+        // The Guard is silent while the engines keep storing blocks.
         join.clear_published();
         age(&mut join);
         join.observe(&store(owner(1, 1), 0, [1]));
