@@ -339,6 +339,7 @@ mod tests {
         storage::kv,
         transports::zmq::sockets::{SharedPubSocket, bind_pub_socket, send_multipart},
     };
+    use tmq::AsZmqSocket;
     use tokio::time::timeout;
 
     /// A short stand-in for `MAX_SILENCE`. The test Guards send much more often.
@@ -451,8 +452,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_list_is_not_accepted() -> Result<()> {
-        let address = free_address()?;
-        let guard = bind_pub_socket(&address).await?;
+        let guard = bind_pub_socket("tcp://127.0.0.1:*").await?;
+        let address = guard.lock().await.get_socket().get_last_endpoint()?;
+        let address = address.expect("a TCP endpoint is text");
         let (newest, feed) = watch::channel(None);
         let accepted = || feed.borrow().is_some();
         // Each of these IDs takes 9 bytes.
