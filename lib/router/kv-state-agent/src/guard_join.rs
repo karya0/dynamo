@@ -312,6 +312,12 @@ mod tests {
 
         join.observe(&conflicting_store(1));
         let withdrawn = join.update(&held);
+        let counts = BlockCounts {
+            listed: 1,
+            published: 0,
+            unknown: 0,
+        };
+        assert_eq!(join.counts(), counts);
         assert_eq!(withdrawn.len(), 1);
         assert!(matches!(
             &withdrawn[0].event.data,

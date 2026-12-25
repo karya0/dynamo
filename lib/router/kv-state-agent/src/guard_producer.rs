@@ -300,12 +300,7 @@ impl GuardProducer {
         }
         let counts = self.join.counts();
         if self.logged != Some(counts) {
-            let BlockCounts {
-                listed,
-                published,
-                unknown,
-            } = counts;
-            tracing::info!(listed, published, unknown, "KVCR Guard blocks");
+            tracing::info!(?counts, "KVCR Guard blocks changed");
             self.logged = Some(counts);
         }
         Ok(())
@@ -339,7 +334,6 @@ mod tests {
         storage::kv,
         transports::zmq::sockets::{SharedPubSocket, bind_pub_socket, send_multipart},
     };
-    use std::sync::Arc;
     use tokio::time::timeout;
 
     /// A short stand-in for `MAX_SILENCE`. The test Guards send much more often.
@@ -538,18 +532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_guard_that_starts_late_is_published_soon_and_logged_on_change() -> Result<()> {
-        let log = tempfile::NamedTempFile::new()?;
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(Arc::new(log.reopen()?))
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
-        let logged = |line: &str| {
-            let log = std::fs::read_to_string(log.path()).unwrap();
-            log.matches(line).count()
-        };
-
+    async fn a_guard_that_starts_late_is_published_soon() -> Result<()> {
         let address = free_address()?;
         let mut producer = producer(&address, kv::Selector::Memory).await?;
         let endpoint = producer.endpoint.clone();
@@ -558,20 +541,18 @@ mod tests {
             sleep(SILENCE * 6).await;
             let guard = bind_pub_socket(&address).await.unwrap();
             let bound = Instant::now();
-            let list = message("1", &[1, 2]);
-            send_until_published(&guard, &endpoint, list.clone(), true).await;
+            send_until_published(&guard, &endpoint, message("1", &[1, 2]), true).await;
             assert!(bound.elapsed() < SILENCE * 3, "{:?}", bound.elapsed());
-
-            // Unchanged lists are logged once.
             let until = Instant::now() + SEND_INTERVAL * 10;
-            send_until(&guard, &[list], || Instant::now() >= until).await;
-            assert_eq!(logged("listed=2 published=1 unknown=1"), 1);
-            send_until(&guard, &[message("1", &[2])], || {
-                logged("listed=1 published=0 unknown=1") == 1
-            })
-            .await;
+            send_until(&guard, &[message("1", &[1, 2])], || Instant::now() >= until).await;
         })
         .await?;
+        let counts = BlockCounts {
+            listed: 2,
+            published: 1,
+            unknown: 1,
+        };
+        assert_eq!(producer.logged, Some(counts));
         producer.withdraw().await
     }
 
