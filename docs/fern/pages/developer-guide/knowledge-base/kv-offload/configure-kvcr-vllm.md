@@ -184,9 +184,16 @@ Before you start:
 - Run aggregated workers that use the [KV state agent](kvcr.md#the-kv-state-agent). The router sends hints only between workers of the same type, and the Guard counts as aggregated.
 - Set the same compatibility digest on the Guard and on every worker.
 
-1. Start the Guard service with these options added. They require `--guard-count 1`:
+1. Start a separate Guard service for it, with its own `--socket-path` and `--pool-dir`. Do not add these options to the service that your workers use, because it would then refuse the workers:
 
    ```bash
+   mkdir -p /run/kvcr-capacity /dev/shm/kvcr-capacity
+   python3 -m kvcr.service.server \
+     --socket-path /run/kvcr-capacity/memory.sock \
+     --pool-dir /dev/shm/kvcr-capacity \
+     --guard-count 1 \
+     --pool-sizes-gb 32 \
+     --compatibility-digest qwen3-0.6b-v1 \
      --control-port 23290 \
      --control-advertise-host 10.0.0.5 \
      --residency-port 7001 \
@@ -218,13 +225,14 @@ Limits:
 
 - The process learns what a block contains from the KV events of workers, and of other Guards' processes. It keeps this only in memory and cannot replay the events. A block that it does not know gets no hints until a worker stores it again, or another Guard's process publishes it again. It does not know a block that:
   - was stored before the process started or restarted.
-  - reaches the Guard only after workers have stored 32,768 to 65,536 other blocks since.
+  - reaches the Guard only after workers have stored many other blocks since: 32,768 to 65,536 if the Guard is empty, and only 16,384 to 32,768 if it holds 16,384 blocks.
   - was stored while the process had no subscription to the KV events. When the subscription fails, the process withdraws the Guard's blocks and subscribes again after 1 second. A failed connection to the Guard does not interrupt the subscription.
 - After 3 seconds without a valid list, the process withdraws all of the Guard's blocks, and publishes them again when the next list arrives. If that list arrives while a publication is still running, the process can miss the silence and keep the blocks; the list then corrects them.
 - The process sends one event per block, also when it publishes all blocks again. If the list changes during a long publication, the old one is still sent to the end, and the workers' KV events wait. Only a silent or restarted Guard stops it early.
+- The process rejects messages over 1 MiB, which also bounds the list if the Guard's cap of 16,384 blocks is ever raised.
 - If the router misses the last change to the Guard's blocks, it notices after about 6 seconds and then needs a new snapshot. It retries until it gets one, so the total time has no upper bound.
 - A process that is killed cannot withdraw the blocks. Its record expires after 10 seconds with `file` discovery and 30 seconds with `etcd` (`ETCD_LEASE_TTL`). With `kubernetes`, it stays until the Pod is no longer ready.
-- In all these cases, a hint can name a block that is gone; the worker then computes it.
+- While the Guard is silent, while an old list is still being sent, after a missed change, and after the process is killed, a hint can name a block that is gone; the worker then computes it.
 - The Guard has no topology domain. A worker whose `kv_transfer_domain` is required gets no hints for it.
 
 ## Configuration Reference

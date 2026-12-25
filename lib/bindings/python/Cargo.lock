@@ -2599,6 +2599,7 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
+ "tmq",
  "tokio",
  "tokio-util",
  "tracing",

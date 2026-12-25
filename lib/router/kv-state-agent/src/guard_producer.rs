@@ -17,7 +17,7 @@ use dynamo_runtime::{
     component::Endpoint,
     protocols::EndpointId,
     traits::DistributedRuntimeProvider,
-    transports::{event_plane::EventSubscriber, zmq::sockets::connect_sub_socket},
+    transports::{event_plane::EventSubscriber, zmq::ipv6_option_for},
 };
 use dynamo_state_sync::membership::kv_state_agent::{
     KV_STATE_EVENT_TOPIC_V2, RouterHintAdvertisement,
@@ -37,6 +37,9 @@ use crate::{
 
 /// Time without a valid list after which the Guard's blocks are withdrawn.
 const MAX_SILENCE: Duration = Duration::from_secs(3);
+
+/// Largest message accepted from the Guard. A full list of 16,384 blocks takes about 150 kB.
+const MAX_MESSAGE_BYTES: i64 = 1 << 20;
 
 /// Longest time a published cache owner sends no event.
 const MAX_IDLE: Duration = Duration::from_secs(5);
@@ -97,7 +100,12 @@ async fn receive_until_silent(
     max_silence: Duration,
     newest: &watch::Sender<Option<GuardList>>,
 ) -> Result<()> {
-    let mut socket = connect_sub_socket(address, None).await?;
+    let mut socket = tmq::subscribe(&tmq::Context::new())
+        .set_linger(0)
+        .set_ipv6(ipv6_option_for(address)?)
+        .set_maxmsgsize(MAX_MESSAGE_BYTES)
+        .connect(address)?
+        .subscribe(b"")?;
     let mut expiry = Instant::now() + max_silence;
     while let Ok(message) = timeout_at(expiry, socket.next()).await {
         let message = message.context("the socket closed")??;
@@ -439,6 +447,29 @@ mod tests {
         let _ = timeout(SEND_INTERVAL, &mut receive).await;
         assert!(feed.borrow().is_none());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_oversized_list_is_not_accepted() -> Result<()> {
+        let address = free_address()?;
+        let guard = bind_pub_socket(&address).await?;
+        let (newest, feed) = watch::channel(None);
+        let accepted = || feed.borrow().is_some();
+        // Each of these IDs takes 9 bytes.
+        let oversized = message("1", &vec![u64::MAX; MAX_MESSAGE_BYTES as usize / 9 + 1]);
+        let guard_sends = async {
+            let until = Instant::now() + SILENCE * 3;
+            send_until(&guard, &[oversized], || {
+                accepted() || Instant::now() >= until
+            })
+            .await;
+            assert!(!accepted());
+            send_until(&guard, &[message("1", &[1])], accepted).await;
+        };
+        tokio::select! {
+            _ = receive(&address, SILENCE, newest) => unreachable!(),
+            result = timeout(SILENCE * 20, guard_sends) => Ok(result?),
+        }
     }
 
     #[tokio::test(start_paused = true)]

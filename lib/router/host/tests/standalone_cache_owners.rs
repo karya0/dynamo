@@ -339,7 +339,11 @@ async fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
     // Both routers miss the last change, and still learn about it while nothing else changes.
     to_lose.send_replace(1);
     guard.send(list(GUARD, "1", &NATIVE_IDS[..3]))?;
-    to_lose.subscribe().wait_for(|left| *left == 0).await?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        to_lose.subscribe().wait_for(|left| *left == 0),
+    )
+    .await??;
     let lost = Instant::now();
     wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS).await?;
     wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS[..3]).await?;

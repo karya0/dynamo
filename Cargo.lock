@@ -3197,6 +3197,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tmq",
  "tokio",
  "tokio-util",
  "tracing",
