@@ -104,15 +104,15 @@ async def run_guard(
 @dynamo_worker()
 async def worker(runtime: DistributedRuntime) -> None:
     args = parse_args()
+    namespace = os.environ.get("DYN_NAMESPACE", "dynamo")
+    if args.guard is not None:
+        await run_guard(runtime, namespace, args.guard)
+        return
     if args.max_slots <= 0:
         raise ValueError("--max-slots must be greater than zero")
     if args.slots_per_socket <= 0:
         raise ValueError("--slots-per-socket must be greater than zero")
 
-    namespace = os.environ.get("DYN_NAMESPACE", "dynamo")
-    if args.guard is not None:
-        await run_guard(runtime, namespace, args.guard)
-        return
     host = KvStateAgentHost(
         runtime.endpoint(f"{namespace}.kv_state_agent.control"),
         args.max_slots,

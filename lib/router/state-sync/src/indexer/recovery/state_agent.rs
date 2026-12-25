@@ -2931,6 +2931,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_status_check_continues_after_the_replayed_tail() -> Result<()> {
+        let owner = owner(4);
+        let mut source = source_advertisement(owner);
+        source.ingress_protocol = KvStateIngressProtocol::StandaloneResidencyV1;
+        let identity = KvStateAgentIdentity {
+            cache_owner_id: owner,
+            publisher_id: source.publisher_id,
+            protocol_version: source.protocol_version,
+        };
+        // Event 2 arrives while the snapshot, which covers event 1, is on its way.
+        let mut rank = RankState::default();
+        rank.buffer_recovery_tail(RouterEvent::with_cache_owner(
+            0,
+            KvCacheEvent {
+                event_id: 2,
+                data: KvCacheEventData::Removed(KvCacheRemoveData {
+                    block_hashes: Vec::new(),
+                }),
+                dp_rank: 0,
+            },
+            StorageTier::HostPinned,
+            owner,
+        ));
+        let ingest = bound_ingest(owner, 41, None, None);
+        {
+            let mut ingest = ingest.lock().await;
+            ingest.snapshot_on_gap = true;
+            ingest.tail = Some(OwnerRecoveryTail {
+                attachment_generation: None,
+                schedule_generation: 1,
+                rank,
+            });
+        }
+        let mut state = ready_runtime(WorkerWithDpRank::new(17, 3));
+        state.ingest = Some(ingest);
+        let result = OwnerRecoveryResult::Initial {
+            plan: OwnerRecoveryPlan {
+                owner,
+                source: source.clone(),
+                attachment: None,
+                expected: identity.clone(),
+                recognized_worker: None,
+                previous_publisher_id: None,
+                previous_cursor: 0,
+                recovery_required: false,
+                revision: OwnerRevision::default(),
+                schedule_generation: 1,
+            },
+            status: Ok(KvStateAgentStatus {
+                identity: identity.clone(),
+                attachment: None,
+                cache_owner_ready: true,
+                outbound_cursor: 1,
+            }),
+            recovery: Some(Ok(WorkerKvQueryResponse::StateAgentRecovery {
+                response: Box::new(WorkerKvQueryResponse::Events {
+                    events: Vec::new(),
+                    last_event_id: 1,
+                }),
+                receipt: KvStateRecoveryReceipt {
+                    identity,
+                    attachment_generation: None,
+                    recovered_through_cursor: 1,
+                },
+            })),
+        };
+        let drt = dynamo_runtime::DistributedRuntime::new(
+            dynamo_runtime::Runtime::from_current()?,
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await?;
+        let component = drt.namespace("ns")?.component("router")?;
+        let transport = Arc::new(RuntimeWorkerQueryTransport::new(&component).await?);
+        let (_membership_tx, membership) = watch::channel(membership_view(&[]));
+        let (tx, mut results) = mpsc::unbounded_channel();
+
+        finish_owner_recovery(
+            result,
+            &Indexer::None,
+            Some(&transport),
+            &Arc::new(Semaphore::new(1)),
+            &membership,
+            &HashMap::from([(source.publisher_id, source)]),
+            &HashMap::new(),
+            &mut HashMap::from([(owner, state)]),
+            &Arc::new(RecoveryLane::new()),
+            &tx,
+            &SharedFence::default(),
+        )
+        .await?;
+
+        // The status query itself fails here; only the cursor it hands on matters.
+        let Some(OwnerRecoveryResult::PostStatus {
+            recovered_cursor, ..
+        }) = results.recv().await
+        else {
+            panic!("expected the status check to finish");
+        };
+        assert_eq!(recovered_cursor, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn detached_owner_remains_hint_source_without_scheduling_projection() {
         let owner = owner(4);
         let owner_key = ResidencyOwner::cache_owner(owner).compact_key();

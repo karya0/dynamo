@@ -214,6 +214,7 @@ async def test_guard_mode_stops_on_signal(monkeypatch) -> None:
         "--guard-kv-state-endpoint": "dynamo/backend/generate",
         "--guard-owner-id": "owner",
         "--guard-block-size": "64",
+        "--max-slots": "0",  # Ignored in this mode.
     }
     argv = ["kv_state_agent", *itertools.chain(*options.items())]
     monkeypatch.setattr(sys, "argv", argv)
