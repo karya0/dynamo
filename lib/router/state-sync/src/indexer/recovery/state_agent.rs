@@ -2032,7 +2032,8 @@ async fn finish_owner_recovery(
                 )
                 .await?;
                 // Keep buffering until the post-recovery status confirms readiness.
-                apply_recovery_tail(indexer, &plan, recovered_cursor, &ingest, false).await?;
+                let recovered_cursor =
+                    apply_recovery_tail(indexer, &plan, recovered_cursor, &ingest, false).await?;
                 let Some(transport) = transport else {
                     anyhow::bail!("state-agent recovery transport disappeared");
                 };
