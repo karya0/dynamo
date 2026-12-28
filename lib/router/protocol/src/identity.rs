@@ -273,6 +273,8 @@ impl FromStr for PoolId {
 ///
 /// The digest is resolved from explicit configuration. It must not be derived
 /// from a worker ID, DRT connection ID, rank ordering, or a transport endpoint.
+/// Exception: an owner whose published state ends with its process, such as a
+/// KVCR Guard's publisher, uses a random slot for each start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CacheOwnerId {
     pool: PoolId,
