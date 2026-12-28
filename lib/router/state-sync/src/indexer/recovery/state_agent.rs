@@ -56,7 +56,7 @@ use crate::{
 
 use super::{
     RuntimeWorkerQueryTransport,
-    guard::{self, Guard},
+    guard::{self, Guards},
     recovery_lane::RecoveryLane,
     worker_query_state::RankState,
 };
@@ -336,9 +336,9 @@ pub(super) struct ProjectionFence {
     epoch: u64,
     owners: HashMap<CacheOwnerId, u64>,
     published: HashMap<CacheOwnerId, PublishedOwner>,
-    /// The KVCR Guard, while the router hears from it. Discovery does not know it, so no
-    /// discovery event withdraws it.
-    guard: Option<(CacheOwnerId, RouterHintSourceMetadata)>,
+    /// The KVCR Guards that the router hears from. Discovery does not know them, so no discovery
+    /// event withdraws them.
+    guards: HashMap<CacheOwnerId, RouterHintSourceMetadata>,
 }
 
 pub(super) type SharedFence = Arc<Mutex<ProjectionFence>>;
@@ -384,10 +384,14 @@ impl ProjectionFence {
     pub(super) fn set_guard(
         &mut self,
         indexer: &Indexer,
-        guard: Option<(CacheOwnerId, RouterHintSourceMetadata)>,
+        owner: CacheOwnerId,
+        hint_source: Option<RouterHintSourceMetadata>,
     ) {
-        if self.guard != guard {
-            self.guard = guard;
+        if self.guards.get(&owner) != hint_source.as_ref() {
+            match hint_source {
+                Some(hint_source) => self.guards.insert(owner, hint_source),
+                None => self.guards.remove(&owner),
+            };
             self.publish(indexer);
         }
     }
@@ -429,11 +433,11 @@ impl ProjectionFence {
                 .clone()
                 .map(|(metadata, worker)| (*owner, metadata, worker))
         });
-        let guard = self.guard.clone();
-        let guard = guard.map(|(owner, metadata)| (owner, metadata, None));
+        let guards = self.guards.iter();
+        let guards = guards.map(|(owner, metadata)| (*owner, metadata.clone(), None));
         indexer.set_residency_routing_snapshot(ResidencyRoutingSnapshot::new(
             projection,
-            hint_sources.chain(guard),
+            hint_sources.chain(guards),
         ));
     }
 }
@@ -640,12 +644,11 @@ pub(crate) async fn start_state_agent_router(
     )
     .await?;
     if let Some(address) = guard::configured_address() {
-        let guard = Guard::new(address, worker_type, indexer.clone(), fence.clone());
+        let mut guards = Guards::new(worker_type, indexer.clone(), fence.clone());
         let cancel = cancellation_token.child_token();
         component.drt().runtime().secondary().spawn(async move {
-            cancel
-                .run_until_cancelled(guard.follow(guard::MAX_SILENCE))
-                .await
+            guards.set(guard::owner_id(&address), Some(address)).await;
+            cancel.cancelled().await;
         });
     }
     component.drt().runtime().secondary().spawn(async move {
@@ -2413,7 +2416,11 @@ async fn clear_worker(
     Ok(())
 }
 
-async fn clear_cache_owner(indexer: &Indexer, owner: CacheOwnerId, event_id: u64) -> Result<()> {
+pub(super) async fn clear_cache_owner(
+    indexer: &Indexer,
+    owner: CacheOwnerId,
+    event_id: u64,
+) -> Result<()> {
     indexer
         .try_apply_event(RouterEvent::with_cache_owner(
             0,
