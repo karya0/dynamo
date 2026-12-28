@@ -46,5 +46,7 @@ pub mod shared_cache;
 pub mod types;
 
 #[cfg(test)]
+mod kvcr_guard_tests;
+#[cfg(test)]
 #[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
