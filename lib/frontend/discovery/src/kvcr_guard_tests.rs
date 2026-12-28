@@ -14,7 +14,6 @@ use std::{
 };
 
 use anyhow::{Context as _, Error, Result, ensure};
-use dynamo_env_names::router::DYN_ROUTER_KVCR_GUARD_ADDRESS;
 use dynamo_frontend_protocols::worker::{
     llm_backend::LLMEngineOutput,
     preprocessor::{PreprocessedRequest, RoutingHints},
@@ -46,7 +45,7 @@ use dynamo_router_protocol::{
 use dynamo_runtime::{
     DistributedRuntime, Runtime,
     component::StartedEndpoint,
-    discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec, EventTransportKind},
+    discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec, EventScope, EventTransportKind},
     distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode},
     engine::AsyncEngineContextProvider,
     namespace::NamespaceFilter,
@@ -56,7 +55,7 @@ use dynamo_runtime::{
     transports::zmq::sockets::{SharedPubSocket, bind_pub_socket, send_multipart},
 };
 use dynamo_state_sync::membership::kv_state_agent::{
-    KvStateIngressProtocol, RouterHintAdvertisement,
+    KVCR_GUARD_TOPIC_V1, KvStateIngressProtocol, KvcrGuardAdvertisement, RouterHintAdvertisement,
 };
 use futures::StreamExt;
 use tmq::AsZmqSocket;
@@ -68,6 +67,8 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{ModelManager, ModelWatcher};
 
+/// Where the Guard of a test listens, in the process of that test.
+const GUARD_ADDRESS: &str = "KVCR_GUARD_TEST_ADDRESS";
 const MODEL: &str = "guarded-model";
 const GUARD: &str = "tcp://guard:9000";
 const BLOCK_SIZE: u32 = 16;
@@ -93,17 +94,17 @@ impl Prompt {
     }
 }
 
-/// Runs the named test in a process of its own: the router reads the Guard's address from the
-/// environment, and the TCP server is process-global. Returns the address in that process.
+/// Runs the named test in a process of its own, because the TCP server is process-global. Returns the
+/// Guard's address in that process.
 async fn guard_address(test: &str) -> Option<String> {
-    if let Ok(address) = std::env::var(DYN_ROUTER_KVCR_GUARD_ADDRESS) {
+    if let Ok(address) = std::env::var(GUARD_ADDRESS) {
         return Some(address);
     }
     let directory = tempfile::tempdir().unwrap();
     let address = format!("ipc://{}", directory.path().join("guard").display());
     let mut command = crate::test_utils::isolated_command(&format!("kvcr_guard_tests::{test}"));
     command
-        .env(DYN_ROUTER_KVCR_GUARD_ADDRESS, address)
+        .env(GUARD_ADDRESS, address)
         .env("DYN_TCP_RPC_HOST", "127.0.0.1")
         .env("DYN_TCP_RPC_PORT", "0")
         .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
@@ -145,6 +146,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
 struct Guard {
     changes: std::sync::mpsc::Sender<(Vec<u64>, Vec<u64>)>,
     lists_sent: Arc<AtomicUsize>,
+    registration: Option<DistributedRuntime>,
 }
 
 impl Guard {
@@ -190,6 +192,7 @@ impl Guard {
         Ok(Self {
             changes,
             lists_sent,
+            registration: None,
         })
     }
 
@@ -280,6 +283,25 @@ impl Cluster {
             manager,
             _watcher: AbortOnDropHandle::new(tokio::spawn(watcher)),
         })
+    }
+
+    /// Register the Guard that publishes at `address`. Its record goes with the returned runtime.
+    async fn register_guard(&self, address: &str) -> Result<DistributedRuntime> {
+        let drt = self.runtime().await?;
+        let record = KvcrGuardAdvertisement {
+            feed_address: address.into(),
+        };
+        drt.discovery()
+            .register(DiscoverySpec::EventSource {
+                scope: EventScope::Endpoint {
+                    endpoint: "guarded.workers.generate".into(),
+                },
+                topic: KVCR_GUARD_TOPIC_V1.into(),
+                publisher_id: 1,
+                metadata: serde_json::to_value(record)?,
+            })
+            .await?;
+        Ok(drt)
     }
 
     /// Start a Worker. `slot` tells its cache from others.
@@ -490,13 +512,15 @@ impl Worker {
 
 /// A Guard, a Frontend that listens to it, and two Workers.
 async fn start(address: &str) -> Result<(Guard, Cluster, Frontend, Worker, Worker)> {
-    let guard = Guard::start(address)?;
+    let mut guard = Guard::start(address)?;
     let cluster = Cluster::new()?;
     let frontend = cluster.start_frontend().await?;
     let mut storing = cluster.start_worker(1).await?;
     let mut other = cluster.start_worker(2).await?;
     frontend.find(&mut storing).await?;
     frontend.find(&mut other).await?;
+    // The router has started by now, and finds the Guard nevertheless.
+    guard.registration = Some(cluster.register_guard(address).await?);
     Ok((guard, cluster, frontend, storing, other))
 }
 

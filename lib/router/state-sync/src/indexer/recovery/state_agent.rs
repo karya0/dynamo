@@ -43,7 +43,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::membership::kv_state_agent::{
     KV_STATE_ATTACHMENT_TOPIC_V2, KV_STATE_EVENT_TOPIC_V2, KV_STATE_SOURCE_TOPIC_V2,
-    KvStateAttachmentAdvertisement, KvStateSourceAdvertisement, attachment_record_id,
+    KVCR_GUARD_TOPIC_V1, KvStateAttachmentAdvertisement, KvStateSourceAdvertisement,
+    attachment_record_id,
 };
 use crate::{
     direct_zmq_fan_in::{
@@ -55,9 +56,7 @@ use crate::{
 };
 
 use super::{
-    RuntimeWorkerQueryTransport,
-    guard::{self, Guards},
-    recovery_lane::RecoveryLane,
+    RuntimeWorkerQueryTransport, guard::Guards, recovery_lane::RecoveryLane,
     worker_query_state::RankState,
 };
 
@@ -336,8 +335,8 @@ pub(super) struct ProjectionFence {
     epoch: u64,
     owners: HashMap<CacheOwnerId, u64>,
     published: HashMap<CacheOwnerId, PublishedOwner>,
-    /// The KVCR Guards that the router hears from. Discovery does not know them, so no discovery
-    /// event withdraws them.
+    /// The standalone KVCR Guards that the router hears from. They have their own watch, so no event
+    /// of the owners above withdraws them.
     guards: HashMap<CacheOwnerId, RouterHintSourceMetadata>,
 }
 
@@ -643,14 +642,23 @@ pub(crate) async fn start_state_agent_router(
         cancellation_token.child_token(),
     )
     .await?;
-    if let Some(address) = guard::configured_address() {
-        let mut guards = Guards::new(worker_type, indexer.clone(), fence.clone());
-        let cancel = cancellation_token.child_token();
-        component.drt().runtime().secondary().spawn(async move {
-            guards.set(guard::owner_id(&address), Some(address)).await;
-            cancel.cancelled().await;
-        });
-    }
+    let guard_cancel = cancellation_token.child_token();
+    let guard_records = discovery
+        .list_and_watch(
+            DiscoveryQuery::EventSources(EventSourceQuery::endpoint_topic(
+                endpoint.clone(),
+                KVCR_GUARD_TOPIC_V1,
+            )),
+            Some(guard_cancel.clone()),
+        )
+        .await
+        .context("failed to watch KVCR Guards")?;
+    let guards = Guards::new(worker_type, indexer.clone(), fence.clone());
+    component.drt().runtime().secondary().spawn(async move {
+        guard_cancel
+            .run_until_cancelled(guards.follow_records(guard_records))
+            .await
+    });
     component.drt().runtime().secondary().spawn(async move {
         run_state_agent_router(
             indexer,

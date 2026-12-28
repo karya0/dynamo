@@ -26,6 +26,14 @@ pub const KV_STATE_ATTACHMENT_INTENT_TOPIC_V2: &str = "kv-state-attachment-inten
 pub const KV_STATE_SOURCE_TOPIC_V2: &str = "kv-state-sources-v2";
 pub const KV_STATE_ATTACHMENT_TOPIC_V2: &str = "kv-state-attachments-v2";
 pub const KV_STATE_EVENT_TOPIC_V2: &str = "kv-state-events-v2";
+pub const KVCR_GUARD_TOPIC_V1: &str = "kvcr-guards-v1";
+
+/// A standalone KVCR Guard, registered for the KV state endpoint of the workers it serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvcrGuardAdvertisement {
+    /// Where the Guard publishes the blocks it holds, as `tcp://host:port`.
+    pub feed_address: String,
+}
 
 /// Deterministic identity of one immutable attachment advertisement.
 ///

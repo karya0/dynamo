@@ -5,7 +5,8 @@
 //!
 //! A Guard binds a ZMQ XPUB socket. When a router subscribes, it sends the IDs of all blocks it
 //! can serve, and from then on what changes. A message without a change is its sign of life. The
-//! rest of a block's index entry comes from a worker that stores the block.
+//! rest of a block's index entry comes from a worker that stores the block. Discovery tells which
+//! Guards there are.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -14,7 +15,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use dynamo_env_names::router::DYN_ROUTER_KVCR_GUARD_ADDRESS;
 use dynamo_kv_events::{
     event::{KvCacheEvent, KvCacheEventData, KvCacheRemoveData, RouterEvent},
     residency::StorageTier,
@@ -28,14 +28,20 @@ use dynamo_router_protocol::{
     },
     worker_type::WorkerType,
 };
-use dynamo_runtime::transports::zmq::ipv6_option_for;
+use dynamo_runtime::{
+    discovery::{
+        DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryStream,
+        EventSourceInstanceId,
+    },
+    transports::zmq::ipv6_option_for,
+};
 use futures::StreamExt;
 use serde::Deserialize;
 use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::state_agent::{SharedFence, clear_cache_owner};
-use crate::indexer::Indexer;
+use crate::{indexer::Indexer, membership::kv_state_agent::KvcrGuardAdvertisement};
 
 /// Time without a message after which the Guard is no longer hinted.
 const MAX_SILENCE: Duration = Duration::from_secs(3);
@@ -74,10 +80,7 @@ fn read(message: &tmq::Multipart) -> Result<GuardMessage> {
 }
 
 /// The Guard as a cache owner. No other kind of owner has this pool.
-pub(super) fn owner_id(address: &str) -> CacheOwnerId {
-    let digest = blake3::hash(address.as_bytes()).as_bytes()[..16]
-        .try_into()
-        .expect("BLAKE3 output is 32 bytes");
+fn owner_id(publisher_id: u64) -> CacheOwnerId {
     let source = IdentitySource::Explicit;
     let domain = IndexerDomainId::new(
         CacheSemanticsId::new([0; 16], source),
@@ -85,13 +88,8 @@ pub(super) fn owner_id(address: &str) -> CacheOwnerId {
     );
     CacheOwnerId::new(
         PoolId::new(domain, ClusterId::new(0)),
-        StableDpSlotId::new(digest, source),
+        StableDpSlotId::new(u128::from(publisher_id).to_be_bytes(), source),
     )
-}
-
-pub(super) fn configured_address() -> Option<String> {
-    let address = std::env::var(DYN_ROUTER_KVCR_GUARD_ADDRESS).ok()?;
-    (!address.is_empty()).then_some(address)
 }
 
 /// The Guards that this router follows, until this is dropped.
@@ -114,9 +112,40 @@ impl Guards {
         }
     }
 
+    /// Follow each Guard for as long as it has a record.
+    pub(super) async fn follow_records(mut self, mut records: DiscoveryStream) {
+        while let Some(event) = records.next().await {
+            let (publisher_id, address) = match event {
+                Ok(DiscoveryEvent::Added(DiscoveryInstance::EventSource {
+                    publisher_id,
+                    metadata,
+                    ..
+                })) => match serde_json::from_value::<KvcrGuardAdvertisement>(metadata) {
+                    Ok(record) => (publisher_id, Some(record.feed_address)),
+                    Err(error) => {
+                        tracing::warn!(%error, publisher_id, "Ignoring an invalid KVCR Guard record");
+                        continue;
+                    }
+                },
+                Ok(DiscoveryEvent::Removed(DiscoveryInstanceId::EventSource(
+                    EventSourceInstanceId { publisher_id, .. },
+                ))) => (publisher_id, None),
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, "Ignoring a KVCR Guard discovery error");
+                    continue;
+                }
+            };
+            self.set(owner_id(publisher_id), address).await;
+        }
+        // The Guards found so far are still of use: one that is gone falls silent.
+        tracing::error!("KVCR Guard discovery watch ended; the router will find no other Guard");
+        std::future::pending().await
+    }
+
     /// Follow the Guard `owner` at `address`, or no longer follow it if that is `None`. Either way
     /// its earlier blocks go, and those of the other Guards stay.
-    pub(super) async fn set(&mut self, owner: CacheOwnerId, address: Option<String>) {
+    async fn set(&mut self, owner: CacheOwnerId, address: Option<String>) {
         if let Some(follow) = self.followed.remove(&owner) {
             // It must have ended, or it could still add blocks after they are cleared.
             follow.abort();
@@ -302,14 +331,19 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::membership::kv_state_agent::KVCR_GUARD_TOPIC_V1;
     use dynamo_kv_events::event::{KvCacheStoreData, KvCacheStoredBlockData};
     use dynamo_kv_hashing::LocalBlockHash;
     use dynamo_kv_indexer::{
         KvTransferCandidateSource, LowerTierQueryOptions,
         host::{KvIndexer, KvIndexerMetrics, LowerTierIndexers},
     };
-    use dynamo_runtime::transports::zmq::sockets::{
-        SharedPubSocket, bind_pub_socket, send_multipart,
+    use dynamo_runtime::{
+        discovery::{
+            Discovery, DiscoveryQuery, DiscoverySpec, EventScope, EventSourceQuery, MockDiscovery,
+            SharedMockRegistry,
+        },
+        transports::zmq::sockets::{SharedPubSocket, bind_pub_socket, send_multipart},
     };
     use std::{
         collections::BTreeMap,
@@ -404,10 +438,16 @@ mod tests {
             Self { indexer, fence }
         }
 
+        /// The only Guard.
         fn guard(&self, address: &str) -> Guard {
             let (indexer, fence) = (self.indexer.clone(), self.fence.clone());
-            let owner = owner_id(address);
-            Guard::new(owner, address.into(), WorkerType::Prefill, indexer, fence)
+            Guard::new(
+                owner_id(1),
+                address.into(),
+                WorkerType::Prefill,
+                indexer,
+                fence,
+            )
         }
 
         fn guards(&self, max_silence: Duration) -> Guards {
@@ -424,7 +464,7 @@ mod tests {
                 data,
                 dp_rank: 0,
             };
-            let worker = owner_id(worker);
+            let worker = owner_id(worker.as_bytes()[0].into());
             let event = RouterEvent::with_cache_owner(7, event, StorageTier::HostPinned, worker);
             Ok(self.indexer.try_apply_event(event).await?)
         }
@@ -784,10 +824,10 @@ mod tests {
         let router = Router::new();
         let mut guards = router.guards(SILENCE);
         router.store("x", None, &[1, 2, 3]).await?;
-        guards.set(owner_id(&a), Some(a.clone())).await;
+        guards.set(owner_id(1), Some(a.clone())).await;
         router.wait_for_offers(&[("a", 3)]).await?;
         // The second Guard is added later.
-        guards.set(owner_id(&b), Some(b)).await;
+        guards.set(owner_id(2), Some(b)).await;
         router.wait_for_offers(&[("a", 3), ("b", 2)]).await?;
         router.clear("x").await?;
 
@@ -796,14 +836,14 @@ mod tests {
         router.wait_for_offers(&[("b", 2)]).await?;
         let find = || router.indexer.find_host_blocks(ids(&[3]));
         assert!(!find().await?.is_empty());
-        guards.set(owner_id(&a), None).await;
+        guards.set(owner_id(1), None).await;
         assert!(find().await?.is_empty());
         // The blocks that both held are still there.
         router.wait_for_offers(&[("b", 2)]).await?;
 
         // No worker holds a block any more, so only the other Guard's blocks can be described.
         let _guard_a = RunningGuard::start(&a, "a", "2", &[1, 2, 3]);
-        guards.set(owner_id(&a), Some(a)).await;
+        guards.set(owner_id(1), Some(a)).await;
         router.wait_for_offers(&[("a", 2), ("b", 2)]).await
     }
 
@@ -816,11 +856,11 @@ mod tests {
         let router = Router::new();
         let mut guards = router.guards(DEADLINE);
         router.store("x", None, &[1, 2, 3]).await?;
-        guards.set(owner_id(&a), Some(a.clone())).await;
-        guards.set(owner_id(&b), Some(b)).await;
+        guards.set(owner_id(1), Some(a.clone())).await;
+        guards.set(owner_id(2), Some(b)).await;
         router.wait_for_offers(&[("a", 3), ("b", 2)]).await?;
 
-        guards.set(owner_id(&a), None).await;
+        guards.set(owner_id(1), None).await;
         assert_eq!(router.offers().await, BTreeMap::from([("b".into(), 2)]));
         // A router that still followed the Guard would subscribe again within about 100 ms.
         drop(guard_a);
@@ -840,8 +880,8 @@ mod tests {
         let router = Router::new();
         let mut guards = router.guards(DEADLINE * 100);
         router.store("x", None, &[1, 2, 3]).await?;
-        guards.set(owner_id(&a), Some(a.clone())).await;
-        guards.set(owner_id(&b), Some(b)).await;
+        guards.set(owner_id(1), Some(a.clone())).await;
+        guards.set(owner_id(2), Some(b)).await;
         router.wait_for_offers(&[("a", 3), ("b", 2)]).await?;
         router.clear("x").await?;
 
@@ -864,8 +904,8 @@ mod tests {
         let mut following = routers.each_ref().map(|router| router.guards(DEADLINE));
         for (index, (router, guards)) in routers.iter().zip(&mut following).enumerate() {
             router.store("x", None, &[1, 2, 3]).await?;
-            guards.set(owner_id(&a), Some(a.clone())).await;
-            guards.set(owner_id(&b), Some(b.clone())).await;
+            guards.set(owner_id(1), Some(a.clone())).await;
+            guards.set(owner_id(2), Some(b.clone())).await;
             router.wait_for_offers(&[("a", 3), ("b", 2)]).await?;
             for guard in [&guard_a, &guard_b] {
                 assert_eq!(guard.lists_sent.load(Ordering::SeqCst), index + 1);
@@ -873,5 +913,44 @@ mod tests {
         }
         // The first router got the second lists too.
         routers[0].wait_for_offers(&[("a", 3), ("b", 2)]).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guard_is_followed_while_it_has_a_record() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let [a, b] = two_addresses(&directory);
+        let _guard_a = RunningGuard::start(&a, "a", "1", &[1, 2, 3]);
+        let _guard_b = RunningGuard::start(&b, "b", "1", &[1, 2]);
+        let registry = MockDiscovery::new(None, SharedMockRegistry::new());
+        let query = DiscoveryQuery::EventSources(EventSourceQuery::all());
+        let records = registry.list_and_watch(query, None).await?;
+        let router = Router::new();
+        let follow = router.guards(DEADLINE).follow_records(records);
+        let _following = AbortOnDropHandle::new(tokio::spawn(follow));
+        router.store("x", None, &[1, 2, 3]).await?;
+
+        let register = async |publisher_id, metadata| {
+            let scope = EventScope::Endpoint {
+                endpoint: "ns.workers.generate".into(),
+            };
+            let topic = KVCR_GUARD_TOPIC_V1.into();
+            let spec = DiscoverySpec::EventSource {
+                scope,
+                topic,
+                publisher_id,
+                metadata,
+            };
+            registry.register(spec).await
+        };
+        // An invalid record is ignored, and so are fields that this router does not know.
+        register(3, serde_json::json!({ "other": a })).await?;
+        let record = serde_json::json!({ "feed_address": a, "control_address": "a" });
+        let record_a = register(1, record).await?;
+        router.wait_for_offers(&[("a", 3)]).await?;
+        register(2, serde_json::json!({ "feed_address": b })).await?;
+        router.wait_for_offers(&[("a", 3), ("b", 2)]).await?;
+
+        registry.unregister(record_a).await?;
+        router.wait_for_offers(&[("b", 2)]).await
     }
 }
