@@ -415,6 +415,7 @@ pub async fn start_subscriber(
         indexer.clone(),
         membership_watch.clone(),
         block_size,
+        worker_role.unwrap_or(WorkerType::Aggregated),
         cancel.child_token(),
     )
     .await;

@@ -23,6 +23,7 @@ use dynamo_kv_indexer::host::{
 };
 use dynamo_router_protocol::identity::CacheOwnerId;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::{
     component::Component,
     discovery::{
@@ -54,7 +55,10 @@ use crate::{
 };
 
 use super::{
-    RuntimeWorkerQueryTransport, recovery_lane::RecoveryLane, worker_query_state::RankState,
+    RuntimeWorkerQueryTransport,
+    guard::{self, Guard},
+    recovery_lane::RecoveryLane,
+    worker_query_state::RankState,
 };
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -328,13 +332,16 @@ struct PublishedOwner {
 /// clear or a snapshot. Reconciliation publishes an owner only from a plan made
 /// at its current revision, so a stale plan can never republish it.
 #[derive(Default)]
-struct ProjectionFence {
+pub(super) struct ProjectionFence {
     epoch: u64,
     owners: HashMap<CacheOwnerId, u64>,
     published: HashMap<CacheOwnerId, PublishedOwner>,
+    /// The KVCR Guard, while the router hears from it. Discovery does not know it, so no
+    /// discovery event withdraws it.
+    guard: Option<(CacheOwnerId, RouterHintSourceMetadata)>,
 }
 
-type SharedFence = Arc<Mutex<ProjectionFence>>;
+pub(super) type SharedFence = Arc<Mutex<ProjectionFence>>;
 
 impl ProjectionFence {
     fn revision(&self, owner: &CacheOwnerId) -> OwnerRevision {
@@ -368,10 +375,21 @@ impl ProjectionFence {
         }
     }
 
-    /// Fails closed: nothing is routable until owners are planned again.
-    fn withdraw_all(&mut self, indexer: &Indexer) {
+    /// Fails closed: no discovered owner is routable until owners are planned again.
+    pub(super) fn withdraw_all(&mut self, indexer: &Indexer) {
         self.invalidate(indexer, &Affected::All);
-        indexer.set_residency_routing_snapshot(ResidencyRoutingSnapshot::default());
+        self.publish(indexer);
+    }
+
+    pub(super) fn set_guard(
+        &mut self,
+        indexer: &Indexer,
+        guard: Option<(CacheOwnerId, RouterHintSourceMetadata)>,
+    ) {
+        if self.guard != guard {
+            self.guard = guard;
+            self.publish(indexer);
+        }
     }
 
     /// Publishes every ready owner whose state was planned at its current revision.
@@ -411,9 +429,11 @@ impl ProjectionFence {
                 .clone()
                 .map(|(metadata, worker)| (*owner, metadata, worker))
         });
+        let guard = self.guard.clone();
+        let guard = guard.map(|(owner, metadata)| (owner, metadata, None));
         indexer.set_residency_routing_snapshot(ResidencyRoutingSnapshot::new(
             projection,
-            hint_sources,
+            hint_sources.chain(guard),
         ));
     }
 }
@@ -577,6 +597,7 @@ pub(crate) async fn start_state_agent_router(
     indexer: Indexer,
     membership: KvSourceMembershipWatch,
     expected_block_size: u32,
+    worker_type: WorkerType,
     cancellation_token: CancellationToken,
 ) -> Result<KvStateRouterHandle> {
     let endpoint = membership
@@ -618,6 +639,15 @@ pub(crate) async fn start_state_agent_router(
         cancellation_token.child_token(),
     )
     .await?;
+    if let Some(address) = guard::configured_address() {
+        let guard = Guard::new(address, worker_type, indexer.clone(), fence.clone());
+        let cancel = cancellation_token.child_token();
+        component.drt().runtime().secondary().spawn(async move {
+            cancel
+                .run_until_cancelled(guard.follow(guard::MAX_SILENCE))
+                .await
+        });
+    }
     component.drt().runtime().secondary().spawn(async move {
         run_state_agent_router(
             indexer,

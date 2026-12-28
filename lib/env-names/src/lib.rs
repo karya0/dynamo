@@ -798,6 +798,9 @@ pub mod router {
     /// `EventPlaneSubjectBus` + `BatchedStateSyncHandle` path instead of the legacy
     /// `sequence.rs` publisher/ingress tasks. Defaults to `false`.
     pub const DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2: &str = "DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2";
+
+    /// Where a KVCR Guard publishes the blocks it holds, as `tcp://host:port`. Unset by default.
+    pub const DYN_ROUTER_KVCR_GUARD_ADDRESS: &str = "DYN_ROUTER_KVCR_GUARD_ADDRESS";
 }
 
 /// Request plane transport environment variables
@@ -1255,6 +1258,7 @@ mod tests {
             router::DYN_ROUTER_POLICY_CONFIG,
             router::DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS,
             router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2,
+            router::DYN_ROUTER_KVCR_GUARD_ADDRESS,
             request_plane::DYN_REQUEST_PLANE,
             request_plane::DYN_REQUEST_PLANE_CODEC,
             response_plane::DYN_RESPONSE_PLANE,

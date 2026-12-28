@@ -9,6 +9,7 @@ use crate::membership::KvSourceMembershipWatch;
 
 mod broker_zmq;
 mod direct_zmq;
+mod guard;
 mod recovery_lane;
 mod source_health;
 mod state_agent;
