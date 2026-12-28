@@ -420,6 +420,22 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   Environment variable: `DYN_SERVE_INDEXER`
 </ParamField>
 
+<ParamField path="--kvcr-guard-address" type="string" default="null">
+  **Experimental.** `HOST:PORT` where a capacity-only KVCR Guard publishes the list of its blocks. The
+  frontend publishes them to all routers. Requires
+  `--kvcr-guard-worker-endpoint` and `--kv-cache-block-size`. See
+  [Hint Blocks Held by a Capacity-Only Guard](../../developer-guide/knowledge-base/kv-offload/configure-kvcr-vllm.md#hint-blocks-held-by-a-capacity-only-guard).
+
+  Environment variable: `DYN_KVCR_GUARD_ADDRESS`
+</ParamField>
+
+<ParamField path="--kvcr-guard-worker-endpoint" type="string" default="null">
+  **Experimental.** The endpoint of the workers that use the KVCR Guard, as
+  `NAMESPACE/COMPONENT/ENDPOINT`.
+
+  Environment variable: `DYN_KVCR_GUARD_WORKER_ENDPOINT`
+</ParamField>
+
 <ParamField path="--router-replica-sync / --no-router-replica-sync" type="boolean" default="false">
   Enable best-effort active-sequence synchronization through the Runtime event plane.
   Session-affinity sync is separate and starts with `--router-session-affinity-ttl-secs`. See
