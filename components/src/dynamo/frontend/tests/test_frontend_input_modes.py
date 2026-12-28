@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import importlib.metadata
 import json
+import logging
 import sys
 import types
 from pathlib import Path
@@ -10,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from dynamo.common.config_dump import dump_config
+from dynamo.frontend import main as frontend_main
 from dynamo.frontend.main import (
     CHAT_PROCESSOR_ENTRYPOINT_GROUP,
     parse_args,
@@ -31,6 +34,9 @@ def clear_input_mode_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "DYN_TOOL_CALL_PARSER",
         "DYN_REASONING_PARSER",
         "DYN_ENABLE_ANTHROPIC_API",
+        "DYN_KV_CACHE_BLOCK_SIZE",
+        "DYN_KVCR_GUARD_ADDRESS",
+        "DYN_KVCR_GUARD_WORKER_ENDPOINT",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -344,3 +350,122 @@ def test_chat_processor_config_needs_a_custom_processor(
     )
     with pytest.raises(ValueError, match="only applies to a custom"):
         parse_args()
+
+
+GUARD_OPTIONS = {
+    "--kvcr-guard-address": "10.0.0.5:7001",
+    "--kvcr-guard-worker-endpoint": "workers/backend/generate",
+    "--kv-cache-block-size": "64",
+}
+
+
+def _guard_argv(options: dict[str, str]) -> list[str]:
+    return ["dynamo.frontend", *(part for item in options.items() for part in item)]
+
+
+@pytest.mark.parametrize("missing", GUARD_OPTIONS)
+def test_guard_options_require_each_other(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    options = {k: v for k, v in GUARD_OPTIONS.items() if k != missing}
+    monkeypatch.setattr(sys, "argv", _guard_argv(options))
+    with pytest.raises(ValueError, match=f"missing: {missing}$"):
+        parse_args()
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--kvcr-guard-address", "tcp://10.0.0.5:7001"),
+        ("--kvcr-guard-address", "10.0.0.5"),
+        ("--kvcr-guard-worker-endpoint", "workers.backend.generate"),
+    ],
+)
+def test_guard_options_reject_other_formats(
+    monkeypatch: pytest.MonkeyPatch, option: str, value: str
+) -> None:
+    monkeypatch.setattr(sys, "argv", _guard_argv(GUARD_OPTIONS | {option: value}))
+    with pytest.raises(ValueError, match=f"{option} must be .*, got: {value}$"):
+        parse_args()
+
+
+def test_guard_options_reject_direct_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    options = GUARD_OPTIONS | {"--engine-url": "http://a:30001"}
+    monkeypatch.setattr(sys, "argv", [*_guard_argv(options), "--direct"])
+    with pytest.raises(ValueError, match="--direct cannot be .* --kvcr-guard-address"):
+        parse_args()
+
+
+@pytest.mark.parametrize("producer", ["stops", "fails", "hangs"])
+@pytest.mark.timeout(10)
+async def test_guard_producer_runs_beside_the_frontend(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, producer: str
+) -> None:
+    shutdown = asyncio.Event()
+    producer_done = asyncio.Event()
+    configs = []
+
+    class Runtime:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def endpoint(self, path: str) -> str:
+            return path
+
+        def shutdown(self) -> None:
+            shutdown.set()
+
+    async def run_guard(endpoint: str, config_json: str) -> None:
+        assert endpoint == "workers.frontend.kvcr_guard"
+        configs.append(json.loads(config_json))
+        if producer == "fails":
+            producer_done.set()
+            raise RuntimeError("no Guard today")
+        await shutdown.wait()
+        # The withdrawal takes a moment, or for ever.
+        await asyncio.sleep(3600 if producer == "hangs" else 0.05)
+        producer_done.set()
+
+    async def make_engine(*_args) -> None:
+        pass
+
+    async def run_input(*_args) -> None:
+        while not configs:
+            await asyncio.sleep(0)
+        if producer == "fails":
+            await producer_done.wait()
+        # A failed producer has not stopped the frontend, which ends on its own here.
+        await asyncio.sleep(0.05)
+        assert not shutdown.is_set()
+
+    # async_main sets these; restore them after the test.
+    monkeypatch.setenv(frontend_main.MIN_INITIAL_WORKERS_ENV, "0")
+    monkeypatch.setenv(frontend_main.SESSION_AFFINITY_MAX_ENTRIES_ENV, "1")
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "add_signal_handler", lambda *_args: None
+    )
+    monkeypatch.setattr(sys, "argv", _guard_argv(GUARD_OPTIONS))
+    monkeypatch.setattr(frontend_main, "DistributedRuntime", Runtime)
+    monkeypatch.setattr(frontend_main, "make_engine", make_engine)
+    monkeypatch.setattr(frontend_main, "run_input", run_input)
+    monkeypatch.setattr(
+        frontend_main, "KvStateAgentHost", types.SimpleNamespace(run_guard=run_guard)
+    )
+    if producer == "hangs":
+        monkeypatch.setattr(frontend_main, "KVCR_GUARD_STOP_TIMEOUT_SECS", 0.05)
+    caplog.set_level(logging.INFO, logger=frontend_main.__name__)
+
+    await frontend_main.async_main()
+
+    assert producer_done.is_set() == (producer != "hangs")
+    assert configs == [
+        {
+            "address": "tcp://10.0.0.5:7001",
+            "kv_state_endpoint": "workers/backend/generate",
+            "block_size": 64,
+        }
+    ]
+    assert ("no Guard today" in caplog.text) == (producer == "fails")
+    assert ("before the KVCR Guard blocks are withdrawn" in caplog.text) == (
+        producer == "hangs"
+    )

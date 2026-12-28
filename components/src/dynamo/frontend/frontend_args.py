@@ -209,6 +209,8 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
 
     interactive: bool
     kv_cache_block_size: Optional[int]
+    kvcr_guard_address: Optional[str] = None
+    kvcr_guard_worker_endpoint: Optional[str] = None
     http_host: str
     http_port: int
     batch_gateway_url: Optional[str] = None
@@ -278,7 +280,35 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 "--custom-jinja-template on the worker to replace the chat template."
             )
 
+    def validate_kvcr_guard(self) -> None:
+        guard = {
+            "--kvcr-guard-address": self.kvcr_guard_address,
+            "--kvcr-guard-worker-endpoint": self.kvcr_guard_worker_endpoint,
+        }
+        if not any(guard.values()):
+            return
+        guard["--kv-cache-block-size"] = self.kv_cache_block_size
+        missing = [flag for flag, value in guard.items() if not value]
+        if missing:
+            raise ValueError(
+                "--kvcr-guard-address and --kvcr-guard-worker-endpoint require each "
+                f"other and --kv-cache-block-size; missing: {', '.join(missing)}"
+            )
+        host, _, port = self.kvcr_guard_address.rpartition(":")
+        if "://" in self.kvcr_guard_address or not host or not port.isdecimal():
+            raise ValueError(
+                "--kvcr-guard-address must be HOST:PORT without a scheme, "
+                f"got: {self.kvcr_guard_address}"
+            )
+        parts = self.kvcr_guard_worker_endpoint.split("/")
+        if len(parts) != 3 or not all(parts):
+            raise ValueError(
+                "--kvcr-guard-worker-endpoint must be NAMESPACE/COMPONENT/ENDPOINT, "
+                f"got: {self.kvcr_guard_worker_endpoint}"
+            )
+
     def validate(self) -> None:
+        self.validate_kvcr_guard()
         if (
             self.chat_processor_config is not None
             and self.chat_processor in BUILTIN_CHAT_PROCESSORS
@@ -359,6 +389,11 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 # Direct mode's discovery is process-local: no other router can
                 # find a served index, and this one cannot find a remote one.
                 raise ValueError(f"--direct cannot be combined with {indexer_flag}")
+            if self.kvcr_guard_address:
+                # Nor would it find the workers' KV events or other routers.
+                raise ValueError(
+                    "--direct cannot be combined with --kvcr-guard-address"
+                )
             if self.direct_backend == "policy-scheduler":
                 if self.router_mode not in ("round-robin", "random", "least-loaded"):
                     raise ValueError(
@@ -521,6 +556,26 @@ class FrontendArgGroup(ArgGroup):
             default=None,
             help="KV cache block size (u32).",
             arg_type=int,
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--kvcr-guard-address",
+            env_var="DYN_KVCR_GUARD_ADDRESS",
+            default=None,
+            help=(
+                "HOST:PORT where a capacity-only KVCR Guard publishes the list of its blocks. "
+                "The frontend publishes them to all routers. Requires "
+                "--kvcr-guard-worker-endpoint and --kv-cache-block-size."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--kvcr-guard-worker-endpoint",
+            env_var="DYN_KVCR_GUARD_WORKER_ENDPOINT",
+            default=None,
+            help="The endpoint of the workers that use the KVCR Guard, as NAMESPACE/COMPONENT/ENDPOINT.",
             env=self.env,
         )
 
