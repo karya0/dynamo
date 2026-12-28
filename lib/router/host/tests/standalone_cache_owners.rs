@@ -3,7 +3,12 @@
 
 //! A router hints blocks held by a cache owner that has no engine, such as a KVCR Guard.
 
-use std::{collections::HashMap, io::Write, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+    sync::LazyLock,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use dynamo_kv_events::{
@@ -35,7 +40,8 @@ use dynamo_runtime::{
     discovery::{
         DiscoveryInstance, DiscoveryQuery, EventChannelQuery, EventSourceQuery, EventTransport,
     },
-    distributed::DistributedConfig,
+    distributed::{DiscoveryBackend, DistributedConfig},
+    storage::kv,
     traits::DistributedRuntimeProvider,
     transports::{
         event_plane::EventPublisher,
@@ -47,6 +53,11 @@ use dynamo_state_sync::membership::{
 };
 use futures::StreamExt;
 use tokio::{sync::watch, time::Instant};
+
+/// Runs all tests. A process has one TCP request server, which ends with the runtime of the first
+/// test that needs it.
+static RUNTIME: LazyLock<tokio::runtime::Runtime> =
+    LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
 
 const BLOCK_SIZE: u32 = 64;
 const WORKER_ID: u64 = 7;
@@ -172,7 +183,8 @@ fn engine_stores(id: CacheOwnerId, prompt: &[u32]) -> Result<Vec<RouterEvent>> {
         let event = normalizer
             .normalize_preprocessed(raw, index as u64, worker)
             .context("normalizer dropped the event")?;
-        let mut owned = RouterEvent::with_cache_owner(0, event.event, StorageTier::HostPinned, id);
+        let mut owned =
+            RouterEvent::with_cache_owner(WORKER_ID, event.event, StorageTier::HostPinned, id);
         owned.block_id_mapping = event.block_id_mapping;
         events.push(owned);
     }
@@ -182,12 +194,12 @@ fn engine_stores(id: CacheOwnerId, prompt: &[u32]) -> Result<Vec<RouterEvent>> {
 /// A worker endpoint in its own runtime, and a router configuration that sends fetch hints.
 async fn serving_endpoint(
     policy: &mut tempfile::NamedTempFile,
+    config: DistributedConfig,
 ) -> Result<(Endpoint, KvRouterConfig)> {
     let mut registry = RouterPluginRegistry::default();
     dynamo_router_policies::register(&mut registry)?;
     install_router_plugin_registry(registry);
-    let drt = DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
-        .await?;
+    let drt = DistributedRuntime::new(Runtime::from_current()?, config).await?;
     let endpoint = drt
         .namespace("guard-events")?
         .component("worker")?
@@ -295,10 +307,10 @@ async fn relay_guard_events(endpoint: &Endpoint) -> Result<watch::Sender<usize>>
     Ok(to_lose)
 }
 
-#[tokio::test]
-async fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
+async fn follow_the_list_of_a_guard() -> Result<()> {
     let mut policy = tempfile::NamedTempFile::new()?;
-    let (endpoint, config) = serving_endpoint(&mut policy).await?;
+    let (endpoint, config) =
+        serving_endpoint(&mut policy, DistributedConfig::process_local()).await?;
     let (_workers_tx, workers) = watch::channel(one_worker()?);
     let prompt: Vec<u32> = (1000..1257).collect();
 
@@ -309,7 +321,6 @@ async fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
         serde_json::from_value(serde_json::json!({
             "address": &address,
             "kv_state_endpoint": endpoint.id().to_string(),
-            "owner_id": owner_id(4).to_string(),
             "block_size": BLOCK_SIZE,
         }))?,
     ));
@@ -368,4 +379,96 @@ async fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
     sender.abort();
     endpoint.drt().shutdown();
     tokio::time::timeout(Duration::from_secs(10), producer).await??
+}
+
+/// Wait until routers can find cache owners with `expected` different IDs.
+async fn wait_for_owners(endpoint: &Endpoint, expected: usize) -> Result<()> {
+    let discovery = endpoint.drt().discovery();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let sources = DiscoveryQuery::EventSources(EventSourceQuery::all());
+            let sources = discovery.list(sources).await?;
+            let ids: HashSet<String> = sources
+                .iter()
+                .map(|source| match source {
+                    DiscoveryInstance::EventSource { metadata, .. } => {
+                        metadata["cache_owner_id"].to_string()
+                    }
+                    other => panic!("not an event source: {other:?}"),
+                })
+                .collect();
+            if ids.len() == expected && sources.len() == expected {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("expected {expected} cache owners"))?
+}
+
+async fn lose_one_of_two_publishers_of_a_guard() -> Result<()> {
+    let discovery = tempfile::tempdir()?;
+    let shared = || DistributedConfig {
+        discovery_backend: DiscoveryBackend::KvStore(kv::Selector::File(discovery.path().into())),
+        ..DistributedConfig::process_local()
+    };
+    let mut policy = tempfile::NamedTempFile::new()?;
+    let (endpoint, config) = serving_endpoint(&mut policy, shared()).await?;
+    let (_workers_tx, workers) = watch::channel(one_worker()?);
+    let prompt: Vec<u32> = (1000..1257).collect();
+    let address = free_address()?;
+
+    // Each frontend has a runtime of its own.
+    let mut publishers = Vec::new();
+    for _ in 0..2 {
+        let drt = DistributedRuntime::new(Runtime::from_current()?, shared()).await?;
+        let own_endpoint = drt
+            .namespace(endpoint.id().namespace)?
+            .component("frontend")?
+            .endpoint("guard");
+        let publisher = tokio::spawn(run_guard_producer(
+            own_endpoint,
+            serde_json::from_value(serde_json::json!({
+                "address": &address,
+                "kv_state_endpoint": endpoint.id().to_string(),
+                "block_size": BLOCK_SIZE,
+            }))?,
+        ));
+        publishers.push((drt, publisher));
+    }
+    let (guard, lists) = watch::channel(list(GUARD, "1", &NATIVE_IDS));
+    let events = engine_stores(owner_id(5), &prompt)?;
+    let sender = tokio::spawn(feed_producer(endpoint.clone(), events, address, lists));
+    let router = start_router(&endpoint, workers, config).await?;
+    wait_for_owners(&endpoint, 2).await?;
+    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS).await?;
+
+    let (drt, publisher) = publishers.remove(0);
+    drt.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), publisher).await???;
+    wait_for_owners(&endpoint, 1).await?;
+    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS).await?;
+
+    // The other one still follows the Guard.
+    guard.send(list(GUARD, "1", &NATIVE_IDS[..2]))?;
+    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS[..2]).await?;
+
+    let (drt, publisher) = publishers.remove(0);
+    drt.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), publisher).await???;
+    wait_for_fetch(&router, &prompt, GUARD, &[]).await?;
+    sender.abort();
+    endpoint.drt().shutdown();
+    Ok(())
+}
+
+#[test]
+fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
+    RUNTIME.block_on(follow_the_list_of_a_guard())
+}
+
+#[test]
+fn hints_survive_one_of_two_publishers_of_a_guard() -> Result<()> {
+    RUNTIME.block_on(lose_one_of_two_publishers_of_a_guard())
 }
