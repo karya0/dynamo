@@ -473,6 +473,22 @@ impl Worker {
             ("kv_cache_spec_kind", serde_json::json!("full_attention")),
             ("ownership", serde_json::json!("kvcr")),
         ]);
+        self.publish(event).await
+    }
+
+    /// Publish that the engine's KVCR has dropped `ids` from host memory.
+    async fn remove(&mut self, ids: &[u64]) -> Result<()> {
+        let event = BTreeMap::from([
+            ("type", serde_json::json!("BlockRemoved")),
+            ("block_hashes", serde_json::json!(ids)),
+            ("medium", serde_json::json!("CPU")),
+            ("group_idx", serde_json::json!(0)),
+            ("ownership", serde_json::json!("kvcr")),
+        ]);
+        self.publish(event).await
+    }
+
+    async fn publish(&mut self, event: BTreeMap<&str, serde_json::Value>) -> Result<()> {
         let batch = rmp_serde::to_vec(&(0.0, [event], Some(0)))?;
         let (socket, sent) = &mut self.engine;
         *sent += 1;
@@ -631,5 +647,76 @@ async fn blocks_listed_before_a_worker_stores_them_are_hinted_afterwards() -> Re
     frontend.assert_hint_stays(&mut other, prompt, &[]).await?;
     frontend
         .wait_for_hint(&mut other, Some(&mut storing), prompt, &prompt.ids())
+        .await
+}
+
+/// A Worker that lives on evicts single blocks. Its "removed" and the Guard's "added" reach the
+/// router on two connections, so either can come first.
+#[tokio::test]
+async fn an_evicted_block_is_hinted_only_if_the_guard_added_it_first() -> Result<()> {
+    let test = "an_evicted_block_is_hinted_only_if_the_guard_added_it_first";
+    let Some(address) = guard_address(test).await else {
+        return Ok(());
+    };
+    let (guard, cluster, frontend, mut storing, mut other) = start(&address).await?;
+    // The Worker evicts the last block of the first two prompts.
+    let (added_first, removed_first, marker) = (Prompt(1), Prompt(2), Prompt(3));
+    let (added_first_ids, removed_first_ids) = (added_first.ids(), removed_first.ids());
+    let (kept, evicted) = removed_first_ids.split_at(3);
+    guard.change(&[&added_first_ids[..], kept, &marker.ids()].concat(), &[]);
+    frontend
+        .wait_for_hint(
+            &mut other,
+            Some(&mut storing),
+            added_first,
+            &added_first_ids,
+        )
+        .await?;
+    // The hint for the other blocks shows that the router got the whole prompt.
+    frontend
+        .wait_for_hint(&mut other, Some(&mut storing), removed_first, kept)
+        .await?;
+
+    storing.remove(&[added_first_ids[3], evicted[0]]).await?;
+    // The router applies a Worker's events in order: once it knows the marker, the blocks are gone.
+    frontend
+        .wait_for_hint(&mut other, Some(&mut storing), marker, &marker.ids())
+        .await?;
+
+    // "Added" came first: the Guard keeps the block.
+    frontend
+        .assert_hint_stays(&mut other, added_first, &added_first_ids)
+        .await?;
+
+    // "Removed" came first: nobody can describe the block, and signs of life do not change that.
+    guard.change(evicted, &[]);
+    frontend
+        .assert_hint_stays(&mut other, removed_first, kept)
+        .await?;
+
+    // Once a Worker stores the block again, the Guard's next sign of life is enough.
+    frontend
+        .wait_for_hint(
+            &mut other,
+            Some(&mut storing),
+            removed_first,
+            &removed_first_ids,
+        )
+        .await?;
+
+    // KNOWN GAP, not the wanted result: a router that starts after the eviction gets the block's
+    // ID in the full list, but no Worker describes it, so the Guard's copy cannot be used.
+    let lists_sent = guard.lists_sent();
+    let late = cluster.start_frontend().await?;
+    late.find(&mut other).await?;
+    let known = &added_first_ids[..3];
+    late.wait_for_hint(&mut other, None, added_first, known)
+        .await?;
+    assert_eq!(guard.lists_sent(), lists_sent + 1);
+    late.assert_hint_stays(&mut other, added_first, known)
+        .await?;
+    // The first router still has it.
+    frontend
+        .assert_hint_stays(&mut other, added_first, &added_first_ids)
         .await
 }
