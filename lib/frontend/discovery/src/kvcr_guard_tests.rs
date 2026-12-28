@@ -571,19 +571,19 @@ async fn blocks_listed_after_their_worker_is_deleted_are_not_hinted() -> Result<
     };
     let (guard, _cluster, frontend, mut storing, mut other) = start(&address).await?;
     let prompt = Prompt(1);
-    let (first, rest) = prompt.ids().split_at(1);
-    let (first, rest) = (first.to_vec(), rest.to_vec());
+    let ids = prompt.ids();
+    let (first, rest) = ids.split_at(1);
     // The first block shows that the router knows the prompt.
-    guard.change(&first, &[]);
+    guard.change(first, &[]);
     frontend
-        .wait_for_hint(&mut other, Some(&mut storing), prompt, &first)
+        .wait_for_hint(&mut other, Some(&mut storing), prompt, first)
         .await?;
 
     storing.delete().await?;
     sleep(SETTLED).await;
-    guard.change(&rest, &[]);
+    guard.change(rest, &[]);
     frontend
-        .assert_hint_stays(&mut other, prompt, &first)
+        .assert_hint_stays(&mut other, prompt, first)
         .await?;
 
     guard.change(&[], &prompt.ids());
