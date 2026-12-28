@@ -51,8 +51,9 @@ def free_port():
         return probe.getsockname()[1]
 
 
-def owner_id(slot):
-    return f"{'01' * 16}:{'02' * 16}/{3:016x}/{slot:032x}"
+def owner_id(slot, semantics="01"):
+    """A cache owner ID; `semantics` makes its indexer domain."""
+    return f"{semantics * 16}:{'02' * 16}/{3:016x}/{slot:032x}"
 
 
 def chain(name, blocks):
@@ -115,6 +116,7 @@ class Worker:
     def __init__(self, test, name, dynamo, kvcr):
         self.test, self.name, self.dynamo, self.kvcr = test, name, dynamo, kvcr
         self.steps = {}
+        self.sent_events = 0
         if dynamo is not None:
             self.reader = asyncio.create_task(self.read())
 
@@ -143,6 +145,7 @@ class Worker:
         if self.dynamo is not None:
             for event in events:
                 self.dynamo.child.stdin.write(json.dumps(event).encode() + b"\n")
+            self.sent_events += len(events)
             await self.dynamo.child.stdin.drain()
         if "error" in answer:
             raise Failure(f"{self.name}: {op}: {answer['error']}")
@@ -381,13 +384,14 @@ class Test:
             raise Failure(f"{name}: the KVCR Worker did not start")
         return kvcr, json.loads(hello)["endpoint"]
 
-    async def worker(self, name):
+    async def worker(self, name, semantics="01"):
         self.slot += 1
         kvcr, control = await self.core(name)
         dynamo = await self.spawn(
             name,
             sys.executable,
-            [HERE / "dynamo_worker.py", "--endpoint", ENDPOINT, "--owner", owner_id(self.slot)]
+            [HERE / "dynamo_worker.py", "--endpoint", ENDPOINT]
+            + ["--owner", owner_id(self.slot, semantics)]
             + ["--control", control, "--block-size", BLOCK_SIZE]
             + ["--model-path", MODEL_PATH, "--model-name", MODEL],
             pipes=True,
@@ -1240,6 +1244,108 @@ async def frontend_exit(test):
             await test.stop(frontend)
 
 
+async def later_frontend(test):
+    """8. A frontend that starts later learns only from the first one's new events, then stays alone.
+
+    Before it starts, the Worker describes the blocks. Afterwards a KVCR core without a Dynamo
+    Worker offers half of them to the Guard, so no Worker sends an event: the late frontend can
+    learn them only from the events of the first frontend's Guard owner.
+    """
+    [first], _, worker = await test.start()
+    old = test.prompts("old", 2, 4)  # Published by the first frontend before the late one starts.
+    fresh = test.prompts("fresh", 2, 4)  # Published by the first frontend after that.
+    for name in old:
+        await worker.fill(name)
+    for name in fresh:
+        await worker.store(name)
+        await worker.drop(name)
+    for name in old:
+        await test.wait_hint(first, name, 15)
+    filler = Worker(test, "filler", None, (await test.core("filler"))[0])
+    await asyncio.sleep(1)
+    sent_events = worker.sent_events
+    began = now()
+    late = await test.frontend("frontend-late")
+    await test.model_state(late, True, began)
+    await asyncio.sleep(3)
+    before = dict(test.owners)
+    offered = {}
+    for name in fresh:
+        offered[name] = await filler.fill(name)
+    hinted_after = {
+        frontend.name: round(
+            (await test.wait_hint(frontend, fresh[-1], 15))["sent"] - offered[fresh[-1]], 3
+        )
+        for frontend in (first, late)
+    }
+    own = lambda: [key for key in test.owners if key not in before]  # noqa: E731
+    failure = None
+    try:
+        await test.until("the late frontend publishes its own Guard owner", 20, own)
+    except Failure as error:
+        failure = str(error)
+    await asyncio.sleep(2)
+    both = [(await test.survey(late, names))[:2] for names in (old, fresh)]
+    traffic = Traffic(test, late, fresh)
+    await asyncio.sleep(1)
+    sent, gone = await test.stop(first)
+    await asyncio.sleep(10)
+    await traffic.stop()
+    alone = [(await test.survey(late, names))[:2] for names in (old, fresh)]
+    rows = traffic.since(sent)
+    test.result = {
+        "Guard owners before the offer": len(before),
+        "offer to the late frontend's own owner record, s": (
+            round(test.files[test.owners[own()[0]][1]][0] - offered[fresh[0]], 3) if own() else failure
+        ),
+        "offer to hint, by frontend, s": hinted_after,
+        "Worker events since the late frontend started": worker.sent_events - sent_events,
+        "late frontend, both run, [hinted, all] of blocks published before / after its start": both,
+        "late frontend alone, the same": alone,
+        "late frontend, requests since the first one's stop": len(rows),
+        "of these accepted": sum(1 for r in rows if r["status"] == 200),
+        "of these without a Guard hint": sum(1 for r in rows if not r["guard_blocks"]),
+        "late frontend's producer": test.producer_lines(late),
+    }
+    if worker.sent_events != sent_events:
+        raise Failure("the Worker sent events after the late frontend's start")
+    if failure or alone[1][0] != alone[1][1]:
+        raise Failure(f"the late frontend did not keep the hints: {failure}, {alone}")
+
+
+async def two_domains(test):
+    """9. Two Workers of different indexer domains at one endpoint, with one Guard."""
+    [frontend], _, one = await test.start()
+    two = await test.worker("worker-2", semantics="0a")
+    await two.step("subscribed")
+    await asyncio.sleep(2)
+    [by_one], [by_two] = test.prompts("one", 1, 4), test.prompts("two", 1, 4)
+    names = [by_one, by_two]
+    await one.fill(by_one)
+    await two.fill(by_two)
+    await asyncio.sleep(5)
+    traffic = Traffic(test, frontend, names, period=0.05)
+    await asyncio.sleep(5)
+    await traffic.stop()
+    counts = {}
+    for row in traffic.rows:
+        key = f"{row['prompt']}, answered by {row.get('worker')}, status {row['status']}"
+        entry = counts.setdefault(key, {"requests": 0, "with a Guard hint": 0})
+        entry["requests"] += 1
+        entry["with a Guard hint"] += row["guard_blocks"] > 0
+    await test.stop_worker(one)
+    await asyncio.sleep(1)
+    left = await test.survey(frontend, names)
+    test.result = {
+        "both Workers": counts,
+        "only worker-2, blocks hinted by prompt": left[2],
+        "Guard owners": [owner for owner, _ in test.owners.values()],
+        "producer": test.producer_lines(frontend),
+    }
+    if left[0] != left[1] or any(e["requests"] != e["with a Guard hint"] for e in counts.values()):
+        raise Failure("not every request got a Guard hint")
+
+
 def owner_in(owner, text):
     """Whether `text` names the owner by its last part, the slot."""
     return owner.rsplit("/", 1)[1] in text
@@ -1267,6 +1373,8 @@ CASES = {
     "kill-frontend": kill_frontend,
     "kill-one-of-two": kill_one_of_two,
     "frontend-exit": frontend_exit,
+    "later-frontend": later_frontend,
+    "two-domains": two_domains,
 }
 
 
