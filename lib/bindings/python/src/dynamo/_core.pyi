@@ -3042,6 +3042,11 @@ class KvStateAgentHost:
     ) -> None:
         ...
 
+    @staticmethod
+    async def run_guard(endpoint: Endpoint, config_json: str) -> None:
+        """Publish the blocks of a KVCR Guard until the runtime shuts down."""
+        ...
+
     async def start(self) -> None:
         ...
 

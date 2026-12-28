@@ -19,6 +19,7 @@
 import argparse
 import asyncio
 import importlib.metadata
+import json
 import logging
 import os
 import signal
@@ -37,6 +38,7 @@ from dynamo.llm import (
     EngineType,
     EntrypointArgs,
     FrontendRoute,
+    KvStateAgentHost,
     make_engine,
     run_input,
 )
@@ -56,6 +58,7 @@ MIN_INITIAL_WORKERS_ENV = "DYN_ROUTER_MIN_INITIAL_WORKERS"
 SESSION_AFFINITY_MAX_ENTRIES_ENV = "DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES"
 FRONTEND_ROUTE_ENTRYPOINT_GROUP = "dynamo.frontend.routes"
 CHAT_PROCESSOR_ENTRYPOINT_GROUP = "dynamo.frontend.chat_processors"
+KVCR_GUARD_STOP_TIMEOUT_SECS = 5
 
 # The frontend's TCP listener can exhaust the default soft RLIMIT_NOFILE (1024 on
 # most distros) under high concurrency (see the accept() loop in
@@ -453,6 +456,31 @@ def _export_transport_tls_env(config: FrontendConfig) -> None:
         os.environ["NATS_TLS_CLIENT_KEY_PATH"] = config.nats_tls_client_key_path
 
 
+async def publish_kvcr_guard(
+    runtime: DistributedRuntime, config: FrontendConfig
+) -> None:
+    """Publish the blocks of a KVCR Guard until the runtime shuts down.
+
+    A failure is logged and leaves the frontend serving.
+    """
+    worker_endpoint = config.kvcr_guard_worker_endpoint
+    try:
+        # Routers find the Guard's blocks only in the workers' namespace.
+        namespace = worker_endpoint.split("/")[0]
+        endpoint = runtime.endpoint(f"{namespace}.frontend.kvcr_guard")
+        guard = {
+            "address": f"tcp://{config.kvcr_guard_address}",
+            "kv_state_endpoint": worker_endpoint,
+            "block_size": config.kv_cache_block_size,
+        }
+        logger.info("Listening for the blocks of a KVCR Guard: %s", guard)
+        # Returns once the blocks are withdrawn.
+        await KvStateAgentHost.run_guard(endpoint, json.dumps(guard))
+        logger.info("Stopped publishing KVCR Guard blocks")
+    except Exception:
+        logger.exception("Stopped publishing KVCR Guard blocks after an error")
+
+
 async def async_main():
     """Main async entry point for the Dynamo frontend.
 
@@ -594,6 +622,9 @@ async def async_main():
         config.frontend_route_extensions
     )
 
+    guard_task = None
+    if config.kvcr_guard_address:
+        guard_task = asyncio.create_task(publish_kvcr_guard(runtime, config))
     try:
         if config.interactive:
             await run_input(runtime, "text", engine)
@@ -603,6 +634,15 @@ async def async_main():
             await run_input(runtime, "http", engine, frontend_route_extensions)
     except asyncio.exceptions.CancelledError:
         pass
+    finally:
+        if guard_task is not None:
+            # Also ends the task when the input ended without a signal.
+            runtime.shutdown()
+            _, pending = await asyncio.wait(
+                {guard_task}, timeout=KVCR_GUARD_STOP_TIMEOUT_SECS
+            )
+            if pending:
+                logger.warning("Exiting before the KVCR Guard blocks are withdrawn")
 
 
 async def graceful_shutdown(runtime: DistributedRuntime) -> None:

@@ -93,7 +93,7 @@ Most KVCR problems show up in one of two ways: the worker does not start, or `ca
 
 - Run the KV state agent (`dynamo.kv_state_agent`), one per Dynamo namespace, and set `dynamo_state_agent` on each vLLM worker. Without the state agent, peers stop finding a crashed worker's blocks once the router removes that worker.
 - Keep each worker's `cache_owner_ids` unique and the same across restarts.
-- Keep `compatibility_digest` the same on the worker and the Guard service. Change it when the model, dtype, or block layout changes.
+- Keep `compatibility_digest` the same on the worker and the Guard service. Change it when the model, weights, dtype, or block layout changes.
 - If the Guard service itself restarted, recovery no longer works for its ranks. Restart their workers with it; on Kubernetes, replace the whole Pod.
 
 ## The Guard Service Times Out at Startup
