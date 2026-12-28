@@ -244,7 +244,7 @@ fn list(endpoint: &str, incarnation: &str, ids: &[u64]) -> Option<serde_json::Va
 /// over like a busy engine, because the producer cannot replay what it did not hear.
 async fn feed_producer(
     endpoint: Endpoint,
-    events: Vec<RouterEvent>,
+    events: watch::Receiver<Vec<RouterEvent>>,
     address: String,
     lists: watch::Receiver<Option<serde_json::Value>>,
 ) -> Result<()> {
@@ -253,7 +253,8 @@ async fn feed_producer(
             .await?;
     let guard = bind_pub_socket(&address).await?;
     loop {
-        engine.publish(&events).await?;
+        let batch = events.borrow().clone();
+        engine.publish(&batch).await?;
         let list = lists.borrow().clone();
         if let Some(list) = list {
             send_multipart(&guard, vec![rmp_serde::to_vec(&list)?]).await?;
@@ -325,7 +326,7 @@ async fn follow_the_list_of_a_guard() -> Result<()> {
         }))?,
     ));
     let (guard, lists) = watch::channel(None);
-    let events = engine_stores(owner_id(5), &prompt)?;
+    let (_events, events) = watch::channel(engine_stores(owner_id(5), &prompt)?);
     let sender = tokio::spawn(feed_producer(endpoint.clone(), events, address, lists));
     let router = start_router(&endpoint, workers.clone(), config.clone()).await?;
     wait_for_fetch(&router, &prompt, GUARD, &[]).await?;
@@ -381,86 +382,165 @@ async fn follow_the_list_of_a_guard() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(10), producer).await??
 }
 
-/// Wait until routers can find cache owners with `expected` different IDs.
+/// The IDs of the cache owners that routers can find.
+async fn owner_ids(endpoint: &Endpoint) -> Result<HashSet<String>> {
+    let sources = DiscoveryQuery::EventSources(EventSourceQuery::all());
+    let sources = endpoint.drt().discovery().list(sources).await?;
+    let id = |source: &DiscoveryInstance| match source {
+        DiscoveryInstance::EventSource { metadata, .. } => metadata["cache_owner_id"].to_string(),
+        other => panic!("not an event source: {other:?}"),
+    };
+    let ids: HashSet<String> = sources.iter().map(id).collect();
+    assert_eq!(ids.len(), sources.len(), "two cache owners share an ID");
+    Ok(ids)
+}
+
 async fn wait_for_owners(endpoint: &Endpoint, expected: usize) -> Result<()> {
-    let discovery = endpoint.drt().discovery();
     tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let sources = DiscoveryQuery::EventSources(EventSourceQuery::all());
-            let sources = discovery.list(sources).await?;
-            let ids: HashSet<String> = sources
-                .iter()
-                .map(|source| match source {
-                    DiscoveryInstance::EventSource { metadata, .. } => {
-                        metadata["cache_owner_id"].to_string()
-                    }
-                    other => panic!("not an event source: {other:?}"),
-                })
-                .collect();
-            if ids.len() == expected && sources.len() == expected {
-                return Ok(());
-            }
+        while owner_ids(endpoint).await?.len() != expected {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        Ok(())
     })
     .await
     .with_context(|| format!("expected {expected} cache owners"))?
 }
 
-async fn lose_one_of_two_publishers_of_a_guard() -> Result<()> {
-    let discovery = tempfile::tempdir()?;
-    let shared = || DistributedConfig {
-        discovery_backend: DiscoveryBackend::KvStore(kv::Selector::File(discovery.path().into())),
-        ..DistributedConfig::process_local()
-    };
-    let mut policy = tempfile::NamedTempFile::new()?;
-    let (endpoint, config) = serving_endpoint(&mut policy, shared()).await?;
-    let (_workers_tx, workers) = watch::channel(one_worker()?);
-    let prompt: Vec<u32> = (1000..1257).collect();
-    let address = free_address()?;
+/// A router, an engine and a Guard. Publishers of the Guard run in runtimes of their own, as in
+/// several frontends, and share the discovery.
+struct Cluster {
+    discovery: tempfile::TempDir,
+    _policy: tempfile::NamedTempFile,
+    _workers: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
+    endpoint: Endpoint,
+    prompt: Vec<u32>,
+    router: KvRouter,
+    address: String,
+    guard: watch::Sender<Option<serde_json::Value>>,
+    engine: watch::Sender<Vec<RouterEvent>>,
+}
 
-    // Each frontend has a runtime of its own.
-    let mut publishers = Vec::new();
-    for _ in 0..2 {
-        let drt = DistributedRuntime::new(Runtime::from_current()?, shared()).await?;
-        let own_endpoint = drt
-            .namespace(endpoint.id().namespace)?
+type Publisher = (DistributedRuntime, tokio::task::JoinHandle<Result<()>>);
+
+impl Cluster {
+    async fn start(ids: &[u64]) -> Result<Self> {
+        let discovery = tempfile::tempdir()?;
+        let mut policy = tempfile::NamedTempFile::new()?;
+        let (endpoint, config) = serving_endpoint(&mut policy, shared(&discovery)).await?;
+        let (workers, workers_rx) = watch::channel(one_worker()?);
+        let prompt: Vec<u32> = (1000..1257).collect();
+        let address = free_address()?;
+        let (guard, lists) = watch::channel(list(GUARD, "1", ids));
+        let (engine, events) = watch::channel(engine_stores(owner_id(5), &prompt)?);
+        let feed = feed_producer(endpoint.clone(), events, address.clone(), lists);
+        tokio::spawn(feed);
+        let router = start_router(&endpoint, workers_rx, config).await?;
+        Ok(Self {
+            discovery,
+            _policy: policy,
+            _workers: workers,
+            endpoint,
+            prompt,
+            router,
+            address,
+            guard,
+            engine,
+        })
+    }
+
+    async fn publisher(&self) -> Result<Publisher> {
+        let config = shared(&self.discovery);
+        let drt = DistributedRuntime::new(Runtime::from_current()?, config).await?;
+        let endpoint = drt
+            .namespace(self.endpoint.id().namespace)?
             .component("frontend")?
             .endpoint("guard");
-        let publisher = tokio::spawn(run_guard_producer(
-            own_endpoint,
-            serde_json::from_value(serde_json::json!({
-                "address": &address,
-                "kv_state_endpoint": endpoint.id().to_string(),
-                "block_size": BLOCK_SIZE,
-            }))?,
-        ));
-        publishers.push((drt, publisher));
+        let config = serde_json::from_value(serde_json::json!({
+            "address": &self.address,
+            "kv_state_endpoint": self.endpoint.id().to_string(),
+            "block_size": BLOCK_SIZE,
+        }))?;
+        Ok((drt, tokio::spawn(run_guard_producer(endpoint, config))))
     }
-    let (guard, lists) = watch::channel(list(GUARD, "1", &NATIVE_IDS));
-    let events = engine_stores(owner_id(5), &prompt)?;
-    let sender = tokio::spawn(feed_producer(endpoint.clone(), events, address, lists));
-    let router = start_router(&endpoint, workers, config).await?;
-    wait_for_owners(&endpoint, 2).await?;
-    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS).await?;
 
-    let (drt, publisher) = publishers.remove(0);
+    async fn wait_for_fetch(&self, expected: &[u64]) -> Result<()> {
+        wait_for_fetch(&self.router, &self.prompt, GUARD, expected).await
+    }
+}
+
+fn shared(discovery: &tempfile::TempDir) -> DistributedConfig {
+    DistributedConfig {
+        discovery_backend: DiscoveryBackend::KvStore(kv::Selector::File(discovery.path().into())),
+        ..DistributedConfig::process_local()
+    }
+}
+
+async fn stop((drt, publisher): Publisher) -> Result<()> {
     drt.shutdown();
-    tokio::time::timeout(Duration::from_secs(10), publisher).await???;
-    wait_for_owners(&endpoint, 1).await?;
-    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS).await?;
+    tokio::time::timeout(Duration::from_secs(10), publisher).await??
+}
+
+async fn lose_one_of_two_publishers_of_a_guard() -> Result<()> {
+    let cluster = Cluster::start(&NATIVE_IDS).await?;
+    let first = cluster.publisher().await?;
+    let second = cluster.publisher().await?;
+    wait_for_owners(&cluster.endpoint, 2).await?;
+    cluster.wait_for_fetch(&NATIVE_IDS).await?;
+
+    stop(first).await?;
+    wait_for_owners(&cluster.endpoint, 1).await?;
+    cluster.wait_for_fetch(&NATIVE_IDS).await?;
 
     // The other one still follows the Guard.
-    guard.send(list(GUARD, "1", &NATIVE_IDS[..2]))?;
-    wait_for_fetch(&router, &prompt, GUARD, &NATIVE_IDS[..2]).await?;
+    cluster.guard.send(list(GUARD, "1", &NATIVE_IDS[..2]))?;
+    cluster.wait_for_fetch(&NATIVE_IDS[..2]).await?;
+    stop(second).await?;
+    cluster.wait_for_fetch(&[]).await
+}
 
-    let (drt, publisher) = publishers.remove(0);
-    drt.shutdown();
-    tokio::time::timeout(Duration::from_secs(10), publisher).await???;
-    wait_for_fetch(&router, &prompt, GUARD, &[]).await?;
-    sender.abort();
-    endpoint.drt().shutdown();
-    Ok(())
+async fn learn_from_another_publisher_of_a_guard() -> Result<()> {
+    let cluster = Cluster::start(&NATIVE_IDS).await?;
+    let first = cluster.publisher().await?;
+    cluster.wait_for_fetch(&NATIVE_IDS).await?;
+
+    // No worker stores a block again after the second publisher starts.
+    cluster.engine.send(Vec::new())?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let second = cluster.publisher().await?;
+    // The first one publishes again each time the Guard restarts.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for incarnation in 2.. {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if owner_ids(&cluster.endpoint).await?.len() == 2 {
+                break;
+            }
+            let incarnation = incarnation.to_string();
+            cluster.guard.send(list(GUARD, &incarnation, &NATIVE_IDS))?;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+
+    stop(first).await?;
+    wait_for_owners(&cluster.endpoint, 1).await?;
+    cluster.wait_for_fetch(&NATIVE_IDS).await?;
+    stop(second).await
+}
+
+async fn publish_beside_the_record_of_a_crash() -> Result<()> {
+    let cluster = Cluster::start(&NATIVE_IDS[..2]).await?;
+    let (_crashed_runtime, crashed) = cluster.publisher().await?;
+    cluster.wait_for_fetch(&NATIVE_IDS[..2]).await?;
+    let old = owner_ids(&cluster.endpoint).await?;
+    crashed.abort();
+
+    let next = cluster.publisher().await?;
+    wait_for_owners(&cluster.endpoint, 2).await?;
+    assert!(owner_ids(&cluster.endpoint).await?.is_superset(&old));
+    // Only the new publisher can know about the longer list.
+    cluster.guard.send(list(GUARD, "1", &NATIVE_IDS))?;
+    cluster.wait_for_fetch(&NATIVE_IDS).await?;
+    stop(next).await
 }
 
 #[test]
@@ -471,4 +551,14 @@ fn router_hints_follow_the_list_of_a_guard() -> Result<()> {
 #[test]
 fn hints_survive_one_of_two_publishers_of_a_guard() -> Result<()> {
     RUNTIME.block_on(lose_one_of_two_publishers_of_a_guard())
+}
+
+#[test]
+fn a_late_publisher_learns_from_another_one() -> Result<()> {
+    RUNTIME.block_on(learn_from_another_publisher_of_a_guard())
+}
+
+#[test]
+fn a_publisher_works_beside_the_record_of_a_crashed_one() -> Result<()> {
+    RUNTIME.block_on(publish_beside_the_record_of_a_crash())
 }

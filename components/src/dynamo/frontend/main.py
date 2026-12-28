@@ -638,7 +638,11 @@ async def async_main():
         if guard_task is not None:
             # Also ends the task when the input ended without a signal.
             runtime.shutdown()
-            await asyncio.wait({guard_task}, timeout=KVCR_GUARD_STOP_TIMEOUT_SECS)
+            _, pending = await asyncio.wait(
+                {guard_task}, timeout=KVCR_GUARD_STOP_TIMEOUT_SECS
+            )
+            if pending:
+                logger.warning("Exiting before the KVCR Guard blocks are withdrawn")
 
 
 async def graceful_shutdown(runtime: DistributedRuntime) -> None:

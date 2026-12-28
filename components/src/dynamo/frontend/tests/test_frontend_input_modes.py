@@ -389,10 +389,17 @@ def test_guard_options_reject_other_formats(
         parse_args()
 
 
-@pytest.mark.parametrize("fails", [False, True])
+def test_guard_options_reject_direct_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    options = GUARD_OPTIONS | {"--engine-url": "http://a:30001"}
+    monkeypatch.setattr(sys, "argv", [*_guard_argv(options), "--direct"])
+    with pytest.raises(ValueError, match="--direct cannot be .* --kvcr-guard-address"):
+        parse_args()
+
+
+@pytest.mark.parametrize("producer", ["stops", "fails", "hangs"])
 @pytest.mark.timeout(10)
 async def test_guard_producer_runs_beside_the_frontend(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fails: bool
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, producer: str
 ) -> None:
     shutdown = asyncio.Event()
     producer_done = asyncio.Event()
@@ -411,12 +418,12 @@ async def test_guard_producer_runs_beside_the_frontend(
     async def run_guard(endpoint: str, config_json: str) -> None:
         assert endpoint == "workers.frontend.kvcr_guard"
         configs.append(json.loads(config_json))
-        if fails:
+        if producer == "fails":
             producer_done.set()
             raise RuntimeError("no Guard today")
         await shutdown.wait()
-        # The withdrawal takes a moment.
-        await asyncio.sleep(0.05)
+        # The withdrawal takes a moment, or for ever.
+        await asyncio.sleep(3600 if producer == "hangs" else 0.05)
         producer_done.set()
 
     async def make_engine(*_args) -> None:
@@ -425,7 +432,7 @@ async def test_guard_producer_runs_beside_the_frontend(
     async def run_input(*_args) -> None:
         while not configs:
             await asyncio.sleep(0)
-        if fails:
+        if producer == "fails":
             await producer_done.wait()
         # A failed producer has not stopped the frontend, which ends on its own here.
         await asyncio.sleep(0.05)
@@ -444,11 +451,13 @@ async def test_guard_producer_runs_beside_the_frontend(
     monkeypatch.setattr(
         frontend_main, "KvStateAgentHost", types.SimpleNamespace(run_guard=run_guard)
     )
+    if producer == "hangs":
+        monkeypatch.setattr(frontend_main, "KVCR_GUARD_STOP_TIMEOUT_SECS", 0.05)
     caplog.set_level(logging.INFO, logger=frontend_main.__name__)
 
     await frontend_main.async_main()
 
-    assert producer_done.is_set()
+    assert producer_done.is_set() == (producer != "hangs")
     assert configs == [
         {
             "address": "tcp://10.0.0.5:7001",
@@ -456,4 +465,7 @@ async def test_guard_producer_runs_beside_the_frontend(
             "block_size": 64,
         }
     ]
-    assert ("no Guard today" in caplog.text) == fails
+    assert ("no Guard today" in caplog.text) == (producer == "fails")
+    assert ("before the KVCR Guard blocks are withdrawn" in caplog.text) == (
+        producer == "hangs"
+    )

@@ -110,6 +110,9 @@ Stop the worker from [Start a Worker](#start-a-worker) first: the Guard worker b
 
    `curl localhost:9092/ready` returns `200` once the pool is ready. Registering a large pool can take tens of seconds; if the service times out at startup, raise `--startup-timeout-seconds` (default `60`). The pool lives in `/dev/shm`, and each Guard adds a 100 MiB journal to it. `--pool-sizes-gb` is the pool size in GB per Guard; size it as in [Size the Tiers](#size-the-tiers).
 
+   > [!WARNING]
+   > `--compatibility-digest` must differ whenever the weights, the KV dtype, or the KV layout differ. If two such groups of workers have the same digest, a worker can load blocks computed with other weights and return wrong output. Dynamo does not check this: it does not compare the indexer domains (the first part of `cache_owner_ids`) of workers at one endpoint.
+
 2. Start one state agent. All workers in the Dynamo namespace share it, and `--max-slots` is the number of cache owners it tracks, one per rank across those workers:
 
    ```bash
@@ -182,7 +185,7 @@ Before you start:
 
 - Upgrade every router first. An older router ignores the Guard, and briefly drops its other cache owners each time a Guard starts or stops. It does the same when a frontend withdraws the Guard's blocks and publishes them again, after 3 seconds without a list or a failed publish.
 - Run aggregated workers that use the [KV state agent](kvcr.md#the-kv-state-agent). The Dynamo operator does not start a state agent, so add it to your deployment. The router sends hints only between workers of the same type, and the Guard counts as aggregated.
-- Set the same compatibility digest on the Guard and on every worker.
+- Set the same compatibility digest on the Guard and on every worker that may use its blocks. It is the only protection against [mixing incompatible blocks](#add-guard).
 
 1. Start a separate Guard service for it, with its own `--socket-path` and `--pool-dir`. Do not add these options to the service that your workers use, because it would then refuse the workers:
 
@@ -214,25 +217,27 @@ Before you start:
    | Option | Meaning |
    |---|---|
    | `--kv-cache-block-size` | The workers' `--block-size`. |
-   | `--kvcr-guard-address` | The Guard's IP address, with the `--residency-port` from step 1, and no scheme. A hostname works too, but a DNS lookup that hangs can delay the withdrawal of the Guard's blocks and the exit of the frontend. |
+   | `--kvcr-guard-address` | The Guard's IP address, with the `--residency-port` from step 1, and no scheme. A hostname works too. |
    | `--kvcr-guard-worker-endpoint` | The workers' endpoint, as `NAMESPACE/COMPONENT/ENDPOINT`. Workers with `DYN_NAMESPACE_WORKER_SUFFIX` add it to their namespace: use the full `<base>-<suffix>`. |
 
-   The options require each other. The frontend needs the endpoint because it does not learn it from discovery yet. After a rollout that changes the workers' namespace, restart the frontend with the new endpoint; until then, the new workers get no hints for the Guard.
+   The two `--kvcr-guard-*` options require each other and `--kv-cache-block-size`. They cannot be combined with `--direct`. The frontend needs the endpoint because it does not learn it from discovery yet. After a rollout that changes the workers' namespace, restart the frontend with the new endpoint; until then, the new workers get no hints for the Guard.
 
-With several frontends, give each one the same options. Each publishes the Guard's blocks under a cache owner ID of its own, with a random last segment, so every router keeps one copy of the list per frontend, and hints continue while one frontend is down.
+With several frontends, give each one the same options. Each publishes, under a cache owner ID of its own with a random last segment, the listed blocks whose contents it has learned. So a router keeps up to one copy of a block per frontend, and hints for the block continue while one frontend is down if another one has learned it.
 
-An error while publishing does not stop the frontend. It logs how many blocks the Guard listed, how many of them it published, and how many it does not know, whenever these numbers change. It also warns when it knows none of them. If it still publishes none after workers have stored blocks that the Guard holds, check the endpoint.
+A restarted frontend knows none of the Guard's blocks at first, and a running frontend does not send it the ones that it has already published. So after a restart of the last frontend that knows a block, the block is not offered until a worker stores it again. A rolling restart of all frontends does this to all of the Guard's blocks.
+
+An error while publishing does not stop the frontend. It logs how many blocks the Guard listed, how many of them it published, and how many it does not know, whenever these numbers change. It also warns `No worker at this endpoint has described a block of the KVCR Guard` when it knows none of them. That is normal for a moment after a start. The endpoint is wrong if `published` stays `0` although workers store blocks that the Guard holds: compare `kv_state_endpoint` in the warning with the endpoint that the router uses for the workers.
 
 Limits:
 
 - A frontend serves one Guard.
-- The workers at the endpoint must have the same `cache_owner_ids` value up to the first `/`. The frontend uses the part of the first worker that it hears. It ignores workers with another one, and logs that once.
+- The frontend publishes blocks from all workers at the endpoint, whatever their `cache_owner_ids`. Only the [compatibility digest](#add-guard) keeps workers with other weights or another KV layout from loading them.
 - The Guard's address is fixed. If its IP address changes, restart the frontend with the new one.
 - The frontend learns what a block contains from the KV events of workers, and of other frontends that publish a Guard. It keeps this only in memory and cannot replay the events. A block that it does not know gets no hints from this frontend's list until a worker stores it again, or another frontend publishes it again. It does not know a block that:
   - was stored before the frontend started. So a restart of the frontend loses what it learned, although the Guard still holds the blocks.
   - reaches the Guard only after workers have stored many other blocks since: 32,768 to 65,536 if the Guard is empty, and only 16,384 to 32,768 if it holds 16,384 blocks.
   - was stored while the frontend had no subscription to the KV events. When the subscription fails, the frontend withdraws the Guard's blocks and subscribes again after 1 second. A failed connection to the Guard does not interrupt the subscription.
-- A restart of the state agent or of a worker does not change the Guard's published blocks. New blocks get no hints until the state agent publishes the workers' KV events again.
+- A restart of the state agent or of a worker does not change the Guard's published blocks. Workers do not reconnect to a restarted state agent: restart every worker that was connected to it. Until then, the router does not see their cached blocks, and new blocks in the Guard get no hints.
 - After 3 seconds without a valid list, for example while the Guard restarts, the frontend withdraws all of the Guard's blocks, and publishes them again when the next list arrives. If that list arrives while a publication is still running, the frontend can miss the silence and keep the blocks; the list then corrects them.
 - The frontend sends one event per block, also when it publishes all blocks again. If the list changes during a long publication, the old one is still sent to the end, and the workers' KV events wait. Only a silent or restarted Guard stops it early.
 - The frontend rejects a message frame over 1 MiB. This bounds the Guard's list, which is one frame, but not a message of many frames, so set `--kvcr-guard-address` only to an address that you trust.
