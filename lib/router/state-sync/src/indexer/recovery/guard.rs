@@ -38,7 +38,7 @@ pub(super) const MAX_SILENCE: Duration = Duration::from_secs(3);
 /// Largest message accepted from the Guard: a full list of about 1.8 million blocks.
 const MAX_MESSAGE_BYTES: i64 = 16 << 20;
 
-/// Most blocks looked up in the index at a time, so that events and other lookups get their turn.
+/// Most blocks looked up in the index at a time, so that events get their turn.
 /// Not derived from a measurement.
 const MAX_LOOKUP: usize = 1 << 16;
 
@@ -171,6 +171,7 @@ impl Guard {
         if self.incarnation != message.guard_incarnation {
             self.incarnation = message.guard_incarnation;
             self.unresolved.clear();
+            self.to_retry.clear();
             self.remove(self.held.iter().copied().collect()).await?;
         }
         let mut removed = message.removed_native_ids;
@@ -487,6 +488,18 @@ mod tests {
         assert_eq!(guard.to_retry.len(), MAX_LOOKUP);
         guard.apply(change(&[], &[])).await?;
         router.assert_offer("a", 3).await;
+
+        // A restarted Guard does not wait for the round of the last one.
+        guard.apply(change(&[], &[])).await?;
+        router.clear("x").await?;
+        let restarted = |added: &[u64]| GuardMessage {
+            guard_incarnation: "2".into(),
+            ..change(added, &[])
+        };
+        guard.apply(restarted(&[1])).await?;
+        router.store("x", None, &[1]).await?;
+        guard.apply(restarted(&[])).await?;
+        router.assert_offer("a", 1).await;
         Ok(())
     }
 
