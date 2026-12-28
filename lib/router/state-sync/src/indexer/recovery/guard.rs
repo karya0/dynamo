@@ -38,6 +38,10 @@ pub(super) const MAX_SILENCE: Duration = Duration::from_secs(3);
 /// Largest message accepted from the Guard: a full list of about 1.8 million blocks.
 const MAX_MESSAGE_BYTES: i64 = 16 << 20;
 
+/// Most blocks looked up in the index at a time, so that events and other lookups get their turn.
+/// Not derived from a measurement.
+const MAX_LOOKUP: usize = 1 << 16;
+
 /// Pause after a failed connection or subscription.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -98,6 +102,8 @@ pub(super) struct Guard {
     held: HashSet<BlockHash>,
     /// The Guard's other blocks: no worker that the index knows holds them.
     unresolved: HashSet<BlockHash>,
+    /// Those not yet looked up again in this round. Some may be resolved or removed by now.
+    to_retry: Vec<BlockHash>,
 }
 
 impl Guard {
@@ -116,6 +122,7 @@ impl Guard {
             incarnation: String::new(),
             held: HashSet::new(),
             unresolved: HashSet::new(),
+            to_retry: Vec::new(),
         }
     }
 
@@ -167,21 +174,23 @@ impl Guard {
             self.remove(self.held.iter().copied().collect()).await?;
         }
         let mut removed = message.removed_native_ids;
-        let mut added = message.added_native_ids;
+        let mut unknown = message.added_native_ids;
         if let Some(complete) = message.complete_native_ids {
             removed = self.held.difference(&complete).copied().collect();
             self.unresolved = complete;
             self.unresolved.retain(|id| !self.held.contains(id));
+            unknown = self.unresolved.iter().copied().collect();
+            self.to_retry.clear();
+        } else if removed.is_empty() && unknown.is_empty() {
+            // A sign of life: look again for what workers have stored meanwhile. Not on every
+            // change, because a full Guard sends those all the time.
+            unknown = self.next_retries();
         }
         self.remove(removed).await?;
-        added.retain(|id| !self.held.contains(id));
-        self.unresolved.extend(&added);
-        // Without a change, look again for what workers have stored meanwhile.
-        if added.is_empty() {
-            added.extend(&self.unresolved);
-        }
-        if !added.is_empty() {
-            for store in self.indexer.find_host_blocks(added).await? {
+        unknown.retain(|id| !self.held.contains(id));
+        self.unresolved.extend(&unknown);
+        for ids in unknown.chunks(MAX_LOOKUP) {
+            for store in self.indexer.find_host_blocks(ids.to_vec()).await? {
                 let id = store.blocks[0].block_hash;
                 if self.unresolved.remove(&id) {
                     self.held.insert(id);
@@ -202,6 +211,17 @@ impl Guard {
         let guard = Some((self.owner, hint_source));
         self.fence.lock().await.set_guard(&self.indexer, guard);
         Ok(())
+    }
+
+    /// The unresolved blocks to look up again now. All get their turn before any gets another.
+    fn next_retries(&mut self) -> Vec<BlockHash> {
+        if self.to_retry.is_empty() {
+            self.to_retry.extend(&self.unresolved);
+        }
+        let rest = self.to_retry.len().saturating_sub(MAX_LOOKUP);
+        let mut ids = self.to_retry.split_off(rest);
+        ids.retain(|id| self.unresolved.contains(id));
+        ids
     }
 
     async fn remove(&mut self, mut block_hashes: Vec<BlockHash>) -> Result<()> {
@@ -447,6 +467,26 @@ mod tests {
         router.store("x", None, &[1]).await?;
         guard.apply(complete("b", "2", &[1, 2])).await?;
         router.assert_offer("b", 1).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signs_of_life_retry_the_unresolved_blocks_in_turn() -> Result<()> {
+        let router = Router::new();
+        let mut guard = router.guard("guard");
+        let listed: Vec<u64> = (0..=2 * MAX_LOOKUP as u64).collect();
+        guard.apply(complete("a", "1", &listed)).await?;
+        router.store("x", None, &[1, 2, 3]).await?;
+
+        // A change does not retry the others.
+        guard.apply(change(&[], &[0])).await?;
+        assert_eq!(router.offer().await, None);
+
+        // Two signs of life cover the rest, half of it each.
+        guard.apply(change(&[], &[])).await?;
+        assert_eq!(guard.to_retry.len(), MAX_LOOKUP);
+        guard.apply(change(&[], &[])).await?;
+        router.assert_offer("a", 3).await;
         Ok(())
     }
 
