@@ -389,6 +389,11 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 # Direct mode's discovery is process-local: no other router can
                 # find a served index, and this one cannot find a remote one.
                 raise ValueError(f"--direct cannot be combined with {indexer_flag}")
+            if self.kvcr_guard_address:
+                # Nor would it find the workers' KV events or other routers.
+                raise ValueError(
+                    "--direct cannot be combined with --kvcr-guard-address"
+                )
             if self.direct_backend == "policy-scheduler":
                 if self.router_mode not in ("round-robin", "random", "least-loaded"):
                     raise ValueError(

@@ -58,7 +58,6 @@ MIN_INITIAL_WORKERS_ENV = "DYN_ROUTER_MIN_INITIAL_WORKERS"
 SESSION_AFFINITY_MAX_ENTRIES_ENV = "DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES"
 FRONTEND_ROUTE_ENTRYPOINT_GROUP = "dynamo.frontend.routes"
 CHAT_PROCESSOR_ENTRYPOINT_GROUP = "dynamo.frontend.chat_processors"
-KVCR_GUARD_STOP_TIMEOUT_SECS = 5
 
 # The frontend's TCP listener can exhaust the default soft RLIMIT_NOFILE (1024 on
 # most distros) under high concurrency (see the accept() loop in
@@ -474,7 +473,7 @@ async def publish_kvcr_guard(
             "block_size": config.kv_cache_block_size,
         }
         logger.info("Listening for the blocks of a KVCR Guard: %s", guard)
-        # Returns once the blocks are withdrawn.
+        # Returns once the blocks are withdrawn, or after 5 seconds of trying.
         await KvStateAgentHost.run_guard(endpoint, json.dumps(guard))
         logger.info("Stopped publishing KVCR Guard blocks")
     except Exception:
@@ -638,7 +637,7 @@ async def async_main():
         if guard_task is not None:
             # Also ends the task when the input ended without a signal.
             runtime.shutdown()
-            await asyncio.wait({guard_task}, timeout=KVCR_GUARD_STOP_TIMEOUT_SECS)
+            await guard_task
 
 
 async def graceful_shutdown(runtime: DistributedRuntime) -> None:

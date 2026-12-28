@@ -602,6 +602,13 @@ impl DistributedRuntime {
         self.discovery_client.clone()
     }
 
+    /// This runtime with another discovery client. Endpoints made before keep the old one.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_discovery(mut self, discovery: Arc<dyn Discovery>) -> Self {
+        self.discovery_client = discovery;
+        self
+    }
+
     /// Whether discovery is held in this process's memory, so no other process
     /// sees what this one registers.
     pub fn discovery_is_process_local(&self) -> bool {

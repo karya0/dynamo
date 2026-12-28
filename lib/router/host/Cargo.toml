@@ -59,7 +59,9 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
+dynamo-http-server = { workspace = true }
 dynamo-kv-router = { workspace = true, features = ["testing"] }
 dynamo-kv-state-agent = { workspace = true }
 dynamo-preprocessor = { workspace = true }

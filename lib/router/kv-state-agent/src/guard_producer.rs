@@ -6,7 +6,7 @@
 //! The Guard binds a ZMQ PUB socket and sends the full list of blocks it can serve once a second,
 //! changed or not. Each message replaces the one before it and is the Guard's heartbeat.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, mem::ManuallyDrop, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use dynamo_kv_events::event::{KvCacheEventData, KvCacheRemoveData, RouterEvent};
@@ -29,7 +29,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use tokio::{
     sync::watch,
-    time::{Instant, sleep, timeout_at},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 use crate::{
@@ -46,6 +46,9 @@ const MAX_MESSAGE_BYTES: i64 = 1 << 20;
 
 /// Longest time a published cache owner sends no event.
 const MAX_IDLE: Duration = Duration::from_secs(5);
+
+/// Longest time the last withdrawal may hold up the exit of the process.
+const MAX_WITHDRAWAL: Duration = Duration::from_secs(5);
 
 /// Pause after a failed connection or subscription.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -79,11 +82,13 @@ type Feed = watch::Receiver<Option<GuardList>>;
 
 /// Keep `newest` at the last list that the Guard at `address` sent.
 async fn receive(address: &str, max_silence: Duration, newest: watch::Sender<Option<GuardList>>) {
+    // Never dropped: that would block a runtime thread until a running DNS lookup ends.
+    let context = ManuallyDrop::new(tmq::Context::new());
     loop {
         // Connect again after each silence. A SUB socket sends nothing, so it does not notice that
         // its peer's host is gone, and would not hear a Guard that comes back at the same address.
         // The old socket's unread lists go with it: they say nothing about the Guard now.
-        let result = receive_until_silent(address, max_silence, &newest).await;
+        let result = receive_until_silent(&context, address, max_silence, &newest).await;
         newest.send_replace(None);
         if let Err(error) = result {
             tracing::warn!(
@@ -97,11 +102,12 @@ async fn receive(address: &str, max_silence: Duration, newest: watch::Sender<Opt
 }
 
 async fn receive_until_silent(
+    context: &tmq::Context,
     address: &str,
     max_silence: Duration,
     newest: &watch::Sender<Option<GuardList>>,
 ) -> Result<()> {
-    let mut socket = tmq::subscribe(&tmq::Context::new())
+    let mut socket = tmq::subscribe(context)
         .set_linger(0)
         .set_ipv6(ipv6_option_for(address)?)
         .set_maxmsgsize(MAX_MESSAGE_BYTES)
@@ -151,8 +157,8 @@ async fn publish_while_current<F: Future<Output = Result<()>>>(
 /// Publish the Guard's blocks until the runtime shuts down.
 ///
 /// `endpoint` hosts the Guard's state source. The blocks are withdrawn while the Guard is silent,
-/// and on return. Only an invalid `config` or a failed last withdrawal is an error; other failures
-/// are retried.
+/// and on return, unless that takes longer than `MAX_WITHDRAWAL`. Only an invalid `config` or a
+/// failed last withdrawal is an error; other failures are retried.
 pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig) -> Result<()> {
     // Holds runtime teardown until the blocks are withdrawn.
     let _withdrawal = endpoint.drt().register_graceful_task();
@@ -167,7 +173,11 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
         _ = receive(&address, MAX_SILENCE, newest) => {}
         _ = producer.run(&mut feed) => {}
     }
-    producer.withdraw().await
+    let Ok(result) = timeout(MAX_WITHDRAWAL, producer.withdraw()).await else {
+        tracing::warn!("Shutting down before the KVCR Guard blocks are withdrawn");
+        return Ok(());
+    };
+    result
 }
 
 struct GuardProducer {
@@ -186,10 +196,6 @@ struct GuardProducer {
 impl GuardProducer {
     fn new(endpoint: Endpoint, config: GuardProducerConfig) -> Result<Self> {
         let kv_state_endpoint = EndpointId::from(config.kv_state_endpoint.as_str());
-        ensure!(
-            kv_state_endpoint.namespace == endpoint.id().namespace,
-            "kv_state_endpoint must be in this process's Dynamo namespace"
-        );
         ensure!(config.block_size != 0, "block_size cannot be zero");
         // The owner's stream and learned blocks end with this process, and after a crash a stable
         // ID would clash with its own old record. So each start uses a new one.
@@ -352,7 +358,6 @@ mod tests {
     };
     use std::{cell::Cell, collections::HashSet};
     use tmq::AsZmqSocket;
-    use tokio::time::timeout;
 
     /// A short stand-in for `MAX_SILENCE`. The test Guards send much more often.
     const SILENCE: Duration = Duration::from_millis(400);

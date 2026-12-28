@@ -389,6 +389,13 @@ def test_guard_options_reject_other_formats(
         parse_args()
 
 
+def test_guard_options_reject_direct_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    options = GUARD_OPTIONS | {"--engine-url": "http://a:30001"}
+    monkeypatch.setattr(sys, "argv", [*_guard_argv(options), "--direct"])
+    with pytest.raises(ValueError, match="--direct cannot be .* --kvcr-guard-address"):
+        parse_args()
+
+
 @pytest.mark.parametrize("fails", [False, True])
 @pytest.mark.timeout(10)
 async def test_guard_producer_runs_beside_the_frontend(
