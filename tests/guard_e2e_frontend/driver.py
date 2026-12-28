@@ -86,7 +86,8 @@ class Worker:
     def __init__(self, test, name, dynamo, kvcr):
         self.test, self.name, self.dynamo, self.kvcr = test, name, dynamo, kvcr
         self.steps = {}
-        self.reader = asyncio.create_task(self.read())
+        if dynamo is not None:
+            self.reader = asyncio.create_task(self.read())
 
     async def read(self):
         while line := await self.dynamo.child.stdout.readline():
@@ -109,9 +110,11 @@ class Worker:
         if not line:
             raise Failure(f"{self.name}: the KVCR Worker exited")
         answer = json.loads(line)
-        for event in answer.pop("events"):
-            self.dynamo.child.stdin.write(json.dumps(event).encode() + b"\n")
-        await self.dynamo.child.stdin.drain()
+        events = answer.pop("events")
+        if self.dynamo is not None:
+            for event in events:
+                self.dynamo.child.stdin.write(json.dumps(event).encode() + b"\n")
+            await self.dynamo.child.stdin.drain()
         if "error" in answer:
             raise Failure(f"{self.name}: {op}: {answer['error']}")
         return answer
@@ -197,6 +200,7 @@ class Test:
         self.lists = []
         self.models = {}  # Frontend to its (time, model listed) changes.
         self.files = {}  # Discovery file to its [appeared, disappeared].
+        self.owners = {}  # Publisher ID of each Guard's cache owner to its owner ID and record.
         self.result = {}
         self.slot = 4
         self.http = None
@@ -320,8 +324,8 @@ class Test:
         self.event("guard ready", process=name)
         return process
 
-    async def worker(self, name):
-        self.slot += 1
+    async def core(self, name):
+        """Start a KVCR Worker core; return its process and its control address."""
         kvcr = await self.spawn(
             f"{name}-kvcr",
             self.options.kvcr_python,
@@ -332,11 +336,16 @@ class Test:
         hello = await asyncio.wait_for(kvcr.child.stdout.readline(), 120)
         if not hello:
             raise Failure(f"{name}: the KVCR Worker did not start")
+        return kvcr, json.loads(hello)["endpoint"]
+
+    async def worker(self, name):
+        self.slot += 1
+        kvcr, control = await self.core(name)
         dynamo = await self.spawn(
             name,
             sys.executable,
             [HERE / "dynamo_worker.py", "--endpoint", ENDPOINT, "--owner", owner_id(self.slot)]
-            + ["--control", json.loads(hello)["endpoint"], "--block-size", BLOCK_SIZE]
+            + ["--control", control, "--block-size", BLOCK_SIZE]
             + ["--model-path", MODEL_PATH, "--model-name", MODEL],
             pipes=True,
         )
@@ -384,11 +393,33 @@ class Test:
                 if path not in self.files or self.files[path][1] is not None:
                     self.files[path] = [at, None]
                     self.event("record appeared", at=at, path=path)
+                    if "kv%2Dstate%2Dsources" in path:
+                        self.note_owner(path)
             for path, times in self.files.items():
                 if times[1] is None and path not in present:
                     times[1] = at
                     self.event("record gone", at=at, path=path)
             await asyncio.sleep(0.02)
+
+    def note_owner(self, path):
+        """Note a cache owner without an engine: it is a producer's publication of a Guard."""
+        try:
+            record = json.loads((self.discovery / path).read_text())["metadata"]
+        except (OSError, ValueError) as error:
+            self.problems.append(f"cannot read {path}: {error}")
+            return
+        self.event("cache owner", path=path, record=record)
+        if record["ingress_protocol"] == "standalone_residency_v1":
+            digest = lambda part: bytes(part["digest"]).hex()  # noqa: E731
+            pool, slot = record["cache_owner_id"]["pool"], record["cache_owner_id"]["slot"]
+            domain = pool["indexer_domain"]
+            owner = f"{digest(domain['cache_semantics'])}:{digest(domain['routing_scope'])}"
+            owner += f"/{pool['cluster_id']:016x}/{digest(slot)}"
+            self.owners[path.rsplit("%2F", 1)[1]] = (owner, path)
+
+    def owner_files(self, publisher):
+        """The discovery files that belong to a Guard's cache owner, with their times."""
+        return {path: times for path, times in self.files.items() if publisher in path}
 
     async def watch_guard(self):
         """Read the Guard's lists from its port, with no Dynamo code involved."""
@@ -487,12 +518,15 @@ class Test:
         self.chains.update({name: chain(f"{self.case}/{name}", blocks) for name in names})
         return names
 
-    async def start(self, frontends=("frontend-1",)):
+    async def observe(self):
         self.http = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=30), connector=aiohttp.TCPConnector(limit=0)
         )
         for observer in (self.watch_discovery(), self.watch_guard()):
             self.tasks.append(asyncio.create_task(observer))
+
+    async def start(self, frontends=("frontend-1",)):
+        await self.observe()
         await self.agent()
         if self.options.producer == "process":
             await self.listener()
@@ -926,6 +960,171 @@ async def wrong_endpoint(test):
         await test.stop(wrong)
 
 
+async def early_frontend(test):
+    """A. The Guard lists blocks and the frontend starts before any Worker has sent an event."""
+    await test.observe()
+    await test.agent()
+    await test.guard()
+    held = test.prompts("held", 8, 4)
+    # A KVCR Worker core alone fills the Guard: no Dynamo Worker, so no event.
+    kvcr, _ = await test.core("filler")
+    filler = Worker(test, "filler", None, kvcr)
+    for name in held:
+        await filler.fill(name)
+    await test.stop(kvcr, signal.SIGKILL)
+    await test.until("the Guard lists the blocks", 10, lambda: len(test.lists[-1][2]) == 32)
+    if test.options.producer == "process":
+        await test.listener()
+    clock = lambda: time.strftime("%FT%TZ", time.gmtime())  # noqa: E731
+    times = {"frontend started": clock()}
+    started = now()
+    frontend = await test.frontend("frontend-1")
+    answers = now()
+    await asyncio.sleep(5)
+    owners_before = dict(test.owners)
+    worker = await test.worker("worker-1")
+    times["Worker registered"] = clock()
+    await worker.step("subscribed")
+    await test.model_state(frontend, True, started)
+    traffic = Traffic(test, frontend, held)
+    await asyncio.sleep(5)
+    silent = list(traffic.rows)
+    owners_silent = dict(test.owners)
+    # The first event is about a block that the Guard does not have.
+    [other] = test.prompts("other", 1, 1)
+    first_event = await worker.store(other)
+    times["first event"] = clock()
+    await asyncio.sleep(5)
+    after_first = await test.survey(frontend, held)
+    owners_first = dict(test.owners)
+    # Half of the listed blocks get their events.
+    for name in held[:4]:
+        await worker.store(name)
+        known = await worker.drop(name)
+    times["half of the listed blocks stored and dropped"] = clock()
+    first = await test.wait_hint(frontend, held[0], 30)
+    await asyncio.sleep(3)
+    await traffic.stop()
+    half = await test.survey(frontend, held)
+    owner_times = [test.files[path][0] for _, path in test.owners.values()]
+    test.result = {
+        "clock": times,
+        "frontend start to first answer, s": round(answers - started, 3),
+        "requests before the first event": len(silent),
+        "of these accepted": sum(1 for r in silent if r["status"] == 200),
+        "of these with a Guard hint": sum(1 for r in silent if r["guard_blocks"]),
+        "Guard owners before a Worker / before / after the first event": [
+            len(owners_before),
+            len(owners_silent),
+            len(owners_first),
+        ],
+        "hinted after the first event, about another block": after_first[:2],
+        "first event to the Guard owner's record, s": (
+            round(owner_times[0] - first_event, 3) if owner_times else None
+        ),
+        "positions known to first hint, s": round(first["sent"] - known, 3),
+        "hinted after half the positions": half[2],
+        "owners": [owner for owner, _ in test.owners.values()],
+        "producer": test.producer_lines(frontend),
+    }
+    if any(half[2][name] != 4 for name in held[:4]):
+        raise Failure(f"blocks with known positions got no hint: {half}")
+
+
+async def killed_frontend(test, names):
+    """Kill the first of the frontends with SIGKILL and start a new one at once."""
+    started, _, worker = await test.start(names)
+    held = test.prompts("held", 4, 4)
+    for name in held:
+        await worker.fill(name)
+    for frontend in started:
+        for name in held:
+            await test.wait_hint(frontend, name, 15)
+    owners = dict(test.owners)
+    log = "\n".join(test.producer_lines(started[0]))
+    # With two frontends, the killed one's owner is the one that its own log names.
+    old = [key for key, (owner, _) in owners.items() if len(owners) == 1 or owner_in(owner, log)]
+    if len(old) != 1:
+        raise Failure(f"cannot tell the killed frontend's owner: {owners}, {log}")
+    [old] = old
+    others = [Traffic(test, frontend, held) for frontend in started[1:]]
+    sent, gone = await test.stop(started[0], signal.SIGKILL)
+    begun = now()
+    fresh = await test.frontend("frontend-new")
+    await test.model_state(fresh, True, begun)
+    traffic = Traffic(test, fresh, held)
+    if not others:
+        # Its producer has to learn the positions again, while the old record still exists.
+        for name in held:
+            await worker.store(name)
+            learned = await worker.drop(name)
+    hinted = lambda: next((r for r in traffic.since(begun) if r["guard_blocks"]), None)  # noqa: E731
+    first = await test.until("a Guard hint from the new frontend", 60, hinted)
+    old_gone = lambda: all(t[1] is not None for t in test.owner_files(old).values())  # noqa: E731
+    await test.until("the old owner's records go", 60, old_gone)
+    expired = max(times[1] for times in test.owner_files(old).values())
+    await asyncio.sleep(5)
+    await traffic.stop()
+    for other in others:
+        await other.stop()
+    left = await test.survey(fresh, held)
+    new = [key for key in test.owners if key not in owners]
+    both = [r for r in traffic.rows if first["sent"] <= r["sent"] < expired]
+    later = [r for r in traffic.rows if r["sent"] >= expired]
+    ok = [r for r in traffic.since(begun) if r["status"] == 200]
+    beside = [r for other in others for r in other.since(gone)]
+    test.result = {
+        "old owner": owners[old][0],
+        "new owners": [test.owners[key][0] for key in new],
+        "kill to new owner's record, s": (
+            round(min(test.files[test.owners[key][1]][0] for key in new) - gone, 3) if new else None
+        ),
+        "kill to old owner's last record gone, s": round(expired - gone, 3),
+        "start to first 200, s": round(ok[0]["done"] - begun, 3),
+        "first 200 to first Guard hint, s": round(first["done"] - ok[0]["done"], 3),
+        "positions known to first Guard hint, s": (
+            None if others else round(first["sent"] - learned, 3)
+        ),
+        "while both records exist: requests, with Guard hint": [
+            len(both),
+            sum(1 for r in both if r["guard_blocks"]),
+        ],
+        "after the old one went: requests, with Guard hint": [
+            len(later),
+            sum(1 for r in later if r["guard_blocks"]),
+        ],
+        "hinted at the end": left[:2],
+        "other frontend: requests, with Guard hint": [
+            len(beside),
+            sum(1 for r in beside if r["guard_blocks"]),
+        ],
+        "files of the old owner left": [
+            str(path.relative_to(test.discovery))
+            for path in test.discovery.rglob("*")
+            if old in path.name
+        ],
+        "new frontend's log lines that name the old owner": [
+            line for line in test.producer_lines(fresh) if old in line or owner_in(owners[old][0], line)
+        ],
+        "producer": test.producer_lines(fresh),
+    }
+
+
+def owner_in(owner, text):
+    """Whether `text` names the owner by its last part, the slot."""
+    return owner.rsplit("/", 1)[1] in text
+
+
+async def kill_frontend(test):
+    """B. Kill the only frontend with SIGKILL and start a new one."""
+    await killed_frontend(test, ("frontend-1",))
+
+
+async def kill_one_of_two(test):
+    """B2. The same while a second frontend keeps running."""
+    await killed_frontend(test, ("frontend-1", "frontend-2"))
+
+
 CASES = {
     "normal": normal,
     "replace": replace,
@@ -934,6 +1133,9 @@ CASES = {
     "restart-frontend": restart_frontend,
     "two-frontends": two_frontends,
     "wrong-endpoint": wrong_endpoint,
+    "early-frontend": early_frontend,
+    "kill-frontend": kill_frontend,
+    "kill-one-of-two": kill_one_of_two,
 }
 
 
