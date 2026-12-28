@@ -525,14 +525,14 @@ class Test:
         return changes[-1][0]
 
     def record_gone(self, worker_started, sent):
-        """When the last discovery file of the Worker's model and instance went."""
+        """When the last of the Worker's model and instance records went; None if one is left."""
         times = [
             gone
             for path, (appeared, gone) in self.files.items()
-            if appeared >= worker_started and gone is not None and gone >= sent
-            if "mdc" in path or "instances" in path
+            if appeared >= worker_started and (gone is None or gone >= sent)
+            if path.startswith(("v1/mdc/", "v1/instances/")) and "%2Fbackend%2Fgenerate%2F" in path
         ]
-        return max(times, default=None)
+        return None if None in times else max(times, default=None)
 
     def producer_lines(self, process):
         """The producer's own count lines and warnings in the process that hosts it."""
@@ -541,7 +541,8 @@ class Test:
         return [
             line[:400]
             for line in text.splitlines()
-            if " WARN " in line or "ERROR" in line or ("INFO" in line and "guard" in line.lower())
+            if re.search(r"(?i)kvcr|guard_producer", line)
+            or (re.search(r" WARN | ERROR ", line) and "http-request" not in line)
         ]
 
     async def close(self):
@@ -584,16 +585,24 @@ async def normal(test):
     }
 
 
-async def replace_once(test, frontend, worker, names, sig, name):
-    """Replace the only Worker under steady requests; return the new one and the times."""
+async def replace_once(test, frontend, worker, names, sig, name, settle=2):
+    """Replace the only Worker under steady requests; return the new one and the times.
+
+    The new Worker starts only when the old one's discovery records are gone and the frontend
+    answers 404. An empty model list is not enough: after a SIGKILL the list is empty at once,
+    but the frontend keeps the model and its router, and answers 503, until the records expire.
+    """
     started = worker.steps["started"] - 0.5
     traffic = Traffic(test, frontend, names)
     await asyncio.sleep(1)
     sent, exited = await test.stop_worker(worker, sig)
-    model_gone = await test.model_state(frontend, False, sent)
-    await asyncio.sleep(0.5)
-    record_gone = test.record_gone(started, sent)
-    await asyncio.sleep(0.5)
+    unlisted = await test.model_state(frontend, False, sent)
+    dropped = lambda: next((r for r in traffic.since(sent) if r["status"] == 404), None)  # noqa: E731
+    await test.until("the frontend drops the model", 60, dropped)
+    record_gone = await test.until(
+        "the Worker's records go", 60, lambda: test.record_gone(started, sent)
+    )
+    await asyncio.sleep(1)
     begun = now()
     new = await test.worker(name)
     registered = await new.step("registered")
@@ -607,7 +616,7 @@ async def replace_once(test, frontend, worker, names, sig, name):
         await test.until("first Guard hint for the new Worker", 90, hinted)
     except Failure as error:
         failure = str(error)
-    await asyncio.sleep(2)
+    await asyncio.sleep(settle)
     await traffic.stop()
     rows = traffic.since(sent)
     accepted = [r for r in rows if r["status"] == 200 and r.get("worker") == name]
@@ -618,7 +627,8 @@ async def replace_once(test, frontend, worker, names, sig, name):
         "signal": signal.Signals(sig).name,
         "signal to Worker exit": seconds(exited, sent),
         "signal to record gone": seconds(record_gone, sent),
-        "signal to model gone": seconds(model_gone, sent),
+        "signal to model not listed": seconds(unlisted, sent),
+        "signal to first 404": seconds(dropped()["done"], sent),
         "registered to model listed": seconds(listed, registered),
         "registered to first 200": seconds(accepted[0]["done"], registered) if accepted else None,
         "first 200 to first Guard hint": (
@@ -699,7 +709,7 @@ async def full_list(test):
     if survey[0] < survey[1]:
         raise Failure("not every block was hinted before the replacement")
     worker, outcome = await replace_once(
-        test, frontend, worker, names, signal.SIGTERM, "worker-2"
+        test, frontend, worker, names, signal.SIGTERM, "worker-2", settle=0
     )
     test.result["replacement"] = outcome
     registered = worker.steps["registered"]
@@ -890,7 +900,7 @@ async def wrong_endpoint(test):
     ):
         name = f"frontend-wrong-{index + 1}"
         started = now()
-        outcome = test.result[value] = {}
+        outcome = test.result[value] = {"started": time.strftime("%FT%TZ", time.gmtime())}
         try:
             wrong = await test.frontend(name, worker_endpoint=value)
         except Failure as failure:
