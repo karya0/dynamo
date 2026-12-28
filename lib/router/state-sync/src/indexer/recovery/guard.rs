@@ -233,7 +233,7 @@ mod tests {
     use dynamo_kv_events::event::{KvCacheStoreData, KvCacheStoredBlockData};
     use dynamo_kv_hashing::LocalBlockHash;
     use dynamo_kv_indexer::{
-        KvTransferCandidateSource, LowerTierQueryOptions, TieredMatchProvider,
+        KvTransferCandidateSource, LowerTierQueryOptions,
         host::{KvIndexer, KvIndexerMetrics, LowerTierIndexers},
     };
     use dynamo_runtime::transports::zmq::sockets::{
@@ -369,13 +369,13 @@ mod tests {
             for tier in lower_tier.all() {
                 tier.flush().await;
             }
-            let request = [11, 12, 13].map(LocalBlockHash);
+            let request = [11, 12, 13].map(LocalBlockHash).to_vec();
             let options = LowerTierQueryOptions {
                 retain_kv_transfer_chain: true,
             };
             let matches = self
                 .indexer
-                .find_tiered_matches_with_options(&request, options);
+                .find_tiered_matches_with_options(request, options);
             let candidates = matches.await.unwrap().into_kv_transfer_candidates()?;
             let [(KvTransferCandidateSource::CacheOwner(owner), blocks)] =
                 candidates.owner_prefix_blocks[..]
