@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Makes a KVCR Guard an owner of the blocks it holds, so that hints can name it as a source.
+//! Makes each KVCR Guard an owner of the blocks it holds, so that hints can name it as a source.
 //!
-//! The Guard binds a ZMQ XPUB socket. When a router subscribes, it sends the IDs of all blocks it
+//! A Guard binds a ZMQ XPUB socket. When a router subscribes, it sends the IDs of all blocks it
 //! can serve, and from then on what changes. A message without a change is its sign of life. The
 //! rest of a block's index entry comes from a worker that stores the block.
 
-use std::{collections::HashSet, sync::LazyLock, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use dynamo_env_names::router::DYN_ROUTER_KVCR_GUARD_ADDRESS;
@@ -28,12 +32,13 @@ use dynamo_runtime::transports::zmq::ipv6_option_for;
 use futures::StreamExt;
 use serde::Deserialize;
 use tokio::time::{Instant, sleep, timeout_at};
+use tokio_util::task::AbortOnDropHandle;
 
-use super::state_agent::SharedFence;
+use super::state_agent::{SharedFence, clear_cache_owner};
 use crate::indexer::Indexer;
 
 /// Time without a message after which the Guard is no longer hinted.
-pub(super) const MAX_SILENCE: Duration = Duration::from_secs(3);
+const MAX_SILENCE: Duration = Duration::from_secs(3);
 
 /// Largest message accepted from the Guard: a full list of about 1.8 million blocks.
 const MAX_MESSAGE_BYTES: i64 = 16 << 20;
@@ -68,8 +73,8 @@ fn read(message: &tmq::Multipart) -> Result<GuardMessage> {
     Ok(message)
 }
 
-/// The Guard as a cache owner. No other owner has this pool.
-fn owner_id(address: &str) -> CacheOwnerId {
+/// The Guard as a cache owner. No other kind of owner has this pool.
+pub(super) fn owner_id(address: &str) -> CacheOwnerId {
     let digest = blake3::hash(address.as_bytes()).as_bytes()[..16]
         .try_into()
         .expect("BLAKE3 output is 32 bytes");
@@ -89,8 +94,51 @@ pub(super) fn configured_address() -> Option<String> {
     (!address.is_empty()).then_some(address)
 }
 
-/// What this router knows of the Guard.
-pub(super) struct Guard {
+/// The Guards that this router follows, until this is dropped.
+pub(super) struct Guards {
+    worker_type: WorkerType,
+    indexer: Indexer,
+    fence: SharedFence,
+    max_silence: Duration,
+    followed: HashMap<CacheOwnerId, AbortOnDropHandle<()>>,
+}
+
+impl Guards {
+    pub(super) fn new(worker_type: WorkerType, indexer: Indexer, fence: SharedFence) -> Self {
+        Self {
+            worker_type,
+            indexer,
+            fence,
+            max_silence: MAX_SILENCE,
+            followed: HashMap::new(),
+        }
+    }
+
+    /// Follow the Guard `owner` at `address`, or no longer follow it if that is `None`. Either way
+    /// its earlier blocks go, and those of the other Guards stay.
+    pub(super) async fn set(&mut self, owner: CacheOwnerId, address: Option<String>) {
+        if let Some(follow) = self.followed.remove(&owner) {
+            // It must have ended, or it could still add blocks after they are cleared.
+            follow.abort();
+            let _ = follow.await;
+            let mut fence = self.fence.lock().await;
+            fence.set_guard(&self.indexer, owner, None);
+            drop(fence);
+            if let Err(error) = clear_cache_owner(&self.indexer, owner, 0).await {
+                tracing::warn!(%owner, %error, "Cannot remove the blocks of a KVCR Guard");
+            }
+        }
+        if let Some(address) = address {
+            let (indexer, fence) = (self.indexer.clone(), self.fence.clone());
+            let guard = Guard::new(owner, address, self.worker_type, indexer, fence);
+            let follow = tokio::spawn(guard.follow(self.max_silence));
+            self.followed.insert(owner, AbortOnDropHandle::new(follow));
+        }
+    }
+}
+
+/// What this router knows of one Guard.
+struct Guard {
     address: String,
     owner: CacheOwnerId,
     /// The type of this router's workers: a source serves targets of its own type.
@@ -107,15 +155,16 @@ pub(super) struct Guard {
 }
 
 impl Guard {
-    pub(super) fn new(
+    fn new(
+        owner: CacheOwnerId,
         address: String,
         worker_type: WorkerType,
         indexer: Indexer,
         fence: SharedFence,
     ) -> Self {
         Self {
-            owner: owner_id(&address),
             address,
+            owner,
             worker_type,
             indexer,
             fence,
@@ -127,14 +176,16 @@ impl Guard {
     }
 
     /// Keep the Guard's blocks in the index, and hint the Guard while it is heard.
-    pub(super) async fn follow(mut self, max_silence: Duration) {
+    async fn follow(mut self, max_silence: Duration) {
         loop {
             // A new subscription asks for the full list, which makes up for a lost message. It is
             // also needed after a silence: a SUB socket sends nothing, so it does not notice that
             // its peer's host is gone, and would not hear a Guard that comes back there.
             let result = self.follow_until_silent(max_silence).await;
             // The Guard may still hold its blocks: the next message tells.
-            self.fence.lock().await.set_guard(&self.indexer, None);
+            let mut fence = self.fence.lock().await;
+            fence.set_guard(&self.indexer, self.owner, None);
+            drop(fence);
             if let Err(error) = result {
                 tracing::warn!(
                     error = %format!("{error:#}"),
@@ -209,8 +260,8 @@ impl Guard {
             worker_type: self.worker_type.to_string(),
             topology_domains: Default::default(),
         };
-        let guard = Some((self.owner, hint_source));
-        self.fence.lock().await.set_guard(&self.indexer, guard);
+        let mut fence = self.fence.lock().await;
+        fence.set_guard(&self.indexer, self.owner, Some(hint_source));
         Ok(())
     }
 
@@ -260,10 +311,15 @@ mod tests {
     use dynamo_runtime::transports::zmq::sockets::{
         SharedPubSocket, bind_pub_socket, send_multipart,
     };
-    use std::sync::Arc;
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
     use tmq::AsZmqSocket;
     use tokio::time::timeout;
-    use tokio_util::task::AbortOnDropHandle;
 
     /// A short stand-in for `MAX_SILENCE`. The test Guards send much more often.
     const SILENCE: Duration = Duration::from_millis(400);
@@ -350,7 +406,16 @@ mod tests {
 
         fn guard(&self, address: &str) -> Guard {
             let (indexer, fence) = (self.indexer.clone(), self.fence.clone());
-            Guard::new(address.into(), WorkerType::Prefill, indexer, fence)
+            let owner = owner_id(address);
+            Guard::new(owner, address.into(), WorkerType::Prefill, indexer, fence)
+        }
+
+        fn guards(&self, max_silence: Duration) -> Guards {
+            let (indexer, fence) = (self.indexer.clone(), self.fence.clone());
+            Guards {
+                max_silence,
+                ..Guards::new(WorkerType::Prefill, indexer, fence)
+            }
         }
 
         async fn apply(&self, worker: &str, data: KvCacheEventData) -> Result<()> {
@@ -382,8 +447,9 @@ mod tests {
             self.apply(worker, KvCacheEventData::Cleared).await
         }
 
-        /// The Guard's address and how many of its blocks a request for blocks 1, 2 and 3 can use.
-        async fn offer(&self) -> Option<(String, usize)> {
+        /// The address of each Guard that can be hinted, and how many of its blocks a request for
+        /// blocks 1, 2 and 3 can use.
+        async fn offers(&self) -> BTreeMap<String, usize> {
             let Indexer::Single { lower_tier, .. } = &self.indexer else {
                 unreachable!()
             };
@@ -397,16 +463,42 @@ mod tests {
             let matches = self
                 .indexer
                 .find_tiered_matches_with_options(request, options);
-            let candidates = matches.await.unwrap().into_kv_transfer_candidates()?;
-            let [(KvTransferCandidateSource::CacheOwner(owner), blocks)] =
-                candidates.owner_prefix_blocks[..]
-            else {
-                return None;
+            let Some(candidates) = matches.await.unwrap().into_kv_transfer_candidates() else {
+                return BTreeMap::new();
             };
             let snapshot = candidates.routing_snapshot.unwrap();
-            let source = &snapshot.router_hint_source(owner)?.metadata;
-            assert_eq!(source.worker_type, "prefill");
-            Some((source.source_control_endpoint.clone(), blocks))
+            let offers = candidates.owner_prefix_blocks.iter();
+            offers
+                .filter_map(|(source, blocks)| {
+                    let KvTransferCandidateSource::CacheOwner(owner) = source else {
+                        return None;
+                    };
+                    let source = &snapshot.router_hint_source(*owner)?.metadata;
+                    assert_eq!(source.worker_type, "prefill");
+                    Some((source.source_control_endpoint.clone(), *blocks))
+                })
+                .collect()
+        }
+
+        /// The same for the only Guard.
+        async fn offer(&self) -> Option<(String, usize)> {
+            let mut offers = self.offers().await;
+            assert!(offers.len() <= 1, "{offers:?}");
+            offers.pop_first()
+        }
+
+        async fn wait_for_offers(&self, expected: &[(&str, usize)]) -> Result<()> {
+            let expected = expected
+                .iter()
+                .map(|(guard, blocks)| (guard.to_string(), *blocks));
+            let expected: BTreeMap<_, _> = expected.collect();
+            timeout(DEADLINE, async {
+                while self.offers().await != expected {
+                    sleep(SEND_INTERVAL).await;
+                }
+            })
+            .await
+            .with_context(|| format!("the Guards must offer {expected:?}"))
         }
 
         async fn wait_for_offer(&self, blocks: Option<usize>) -> Result<()> {
@@ -627,5 +719,156 @@ mod tests {
             router.wait_for_offer(Some(2)).await?;
         }
         Ok(())
+    }
+
+    /// A Guard in a thread of its own, until it is dropped. It sends its list whenever a router
+    /// subscribes, and signs of life. Its address in hints is its name.
+    struct RunningGuard {
+        lists_sent: Arc<AtomicUsize>,
+        thread: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+    }
+
+    impl RunningGuard {
+        fn start(address: &str, name: &str, incarnation: &str, listed: &[u64]) -> Self {
+            let socket = zmq::Context::new().socket(zmq::XPUB).unwrap();
+            // Without this, ZMQ reports only the first of several subscribers.
+            socket.set_xpub_verbose(true).unwrap();
+            socket.bind(address).unwrap();
+            let list = encode(serde_json::json!({
+                "guard_endpoint": name, "guard_incarnation": incarnation,
+                "complete_native_ids": listed,
+            }));
+            let sign_of_life = encode(serde_json::json!({
+                "guard_endpoint": name, "guard_incarnation": incarnation,
+            }));
+            let lists_sent = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (sent, stopped) = (lists_sent.clone(), stop.clone());
+            let thread = std::thread::spawn(move || {
+                while !stopped.load(Ordering::SeqCst) {
+                    while let Ok(subscription) = socket.recv_bytes(zmq::DONTWAIT) {
+                        if subscription == [1] {
+                            sent.fetch_add(1, Ordering::SeqCst);
+                            socket.send(&list, 0).unwrap();
+                        }
+                    }
+                    socket.send(&sign_of_life, 0).unwrap();
+                    std::thread::sleep(SEND_INTERVAL);
+                }
+            });
+            Self {
+                lists_sent,
+                thread: Some((stop, thread)),
+            }
+        }
+    }
+
+    impl Drop for RunningGuard {
+        fn drop(&mut self) {
+            let (stop, thread) = self.thread.take().unwrap();
+            stop.store(true, Ordering::SeqCst);
+            let _ = thread.join();
+        }
+    }
+
+    fn two_addresses(directory: &tempfile::TempDir) -> [String; 2] {
+        ["a", "b"].map(|name| format!("ipc://{}", directory.path().join(name).display()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_guard_takes_only_its_own_blocks() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let [a, b] = two_addresses(&directory);
+        let guard_a = RunningGuard::start(&a, "a", "1", &[1, 2, 3]);
+        let _guard_b = RunningGuard::start(&b, "b", "1", &[1, 2]);
+        let router = Router::new();
+        let mut guards = router.guards(SILENCE);
+        router.store("x", None, &[1, 2, 3]).await?;
+        guards.set(owner_id(&a), Some(a.clone())).await;
+        router.wait_for_offers(&[("a", 3)]).await?;
+        // The second Guard is added later.
+        guards.set(owner_id(&b), Some(b)).await;
+        router.wait_for_offers(&[("a", 3), ("b", 2)]).await?;
+        router.clear("x").await?;
+
+        // A dead Guard is not hinted. Its blocks stay until it is removed.
+        drop(guard_a);
+        router.wait_for_offers(&[("b", 2)]).await?;
+        let find = || router.indexer.find_host_blocks(ids(&[3]));
+        assert!(!find().await?.is_empty());
+        guards.set(owner_id(&a), None).await;
+        assert!(find().await?.is_empty());
+        // The blocks that both held are still there.
+        router.wait_for_offers(&[("b", 2)]).await?;
+
+        // No worker holds a block any more, so only the other Guard's blocks can be described.
+        let _guard_a = RunningGuard::start(&a, "a", "2", &[1, 2, 3]);
+        guards.set(owner_id(&a), Some(a)).await;
+        router.wait_for_offers(&[("a", 2), ("b", 2)]).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_guard_is_not_hinted_although_it_lives() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let [a, b] = two_addresses(&directory);
+        let _guard_a = RunningGuard::start(&a, "a", "1", &[1, 2, 3]);
+        let _guard_b = RunningGuard::start(&b, "b", "1", &[1, 2]);
+        let router = Router::new();
+        let mut guards = router.guards(DEADLINE);
+        router.store("x", None, &[1, 2, 3]).await?;
+        guards.set(owner_id(&a), Some(a.clone())).await;
+        guards.set(owner_id(&b), Some(b)).await;
+        router.wait_for_offers(&[("a", 3), ("b", 2)]).await?;
+
+        guards.set(owner_id(&a), None).await;
+        for _ in 0..10 {
+            assert_eq!(router.offers().await, BTreeMap::from([("b".into(), 2)]));
+            sleep(SEND_INTERVAL).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restarted_guard_leaves_the_other_one_alone() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let [a, b] = two_addresses(&directory);
+        let guard_a = RunningGuard::start(&a, "a", "1", &[1, 2, 3]);
+        let guard_b = RunningGuard::start(&b, "b", "1", &[1, 2]);
+        let router = Router::new();
+        let mut guards = router.guards(DEADLINE * 100);
+        router.store("x", None, &[1, 2, 3]).await?;
+        guards.set(owner_id(&a), Some(a.clone())).await;
+        guards.set(owner_id(&b), Some(b)).await;
+        router.wait_for_offers(&[("a", 3), ("b", 2)]).await?;
+        router.clear("x").await?;
+
+        drop(guard_a);
+        let _guard_a = RunningGuard::start(&a, "a", "2", &[1]);
+        router.wait_for_offers(&[("a", 1), ("b", 2)]).await?;
+        // The other one did not have to send its list again.
+        assert_eq!(guard_b.lists_sent.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_router_gets_the_full_list_of_each_guard() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let [a, b] = two_addresses(&directory);
+        let guard_a = RunningGuard::start(&a, "a", "1", &[1, 2, 3]);
+        let guard_b = RunningGuard::start(&b, "b", "1", &[1, 2]);
+        let routers = [Router::new(), Router::new()];
+        // Following ends when these are dropped.
+        let mut following = routers.each_ref().map(|router| router.guards(DEADLINE));
+        for (index, (router, guards)) in routers.iter().zip(&mut following).enumerate() {
+            router.store("x", None, &[1, 2, 3]).await?;
+            guards.set(owner_id(&a), Some(a.clone())).await;
+            guards.set(owner_id(&b), Some(b.clone())).await;
+            router.wait_for_offers(&[("a", 3), ("b", 2)]).await?;
+            for guard in [&guard_a, &guard_b] {
+                assert_eq!(guard.lists_sent.load(Ordering::SeqCst), index + 1);
+            }
+        }
+        // The first router got the second lists too.
+        routers[0].wait_for_offers(&[("a", 3), ("b", 2)]).await
     }
 }
