@@ -12,7 +12,10 @@ use anyhow::{Context, Result, ensure};
 use dynamo_kv_events::event::{KvCacheEventData, KvCacheRemoveData, RouterEvent};
 use dynamo_kv_hashing::ExternalSequenceBlockHash as BlockHash;
 use dynamo_kv_indexer::host::RouterHintSourceMetadata;
-use dynamo_router_protocol::{identity::CacheOwnerId, worker_type::WorkerType};
+use dynamo_router_protocol::{
+    identity::{IdentitySource, StableDpSlotId},
+    worker_type::WorkerType,
+};
 use dynamo_runtime::{
     component::Endpoint,
     protocols::EndpointId,
@@ -59,8 +62,6 @@ pub struct GuardProducerConfig {
     address: String,
     /// The workers' endpoint, as `namespace/component/endpoint`.
     kv_state_endpoint: String,
-    /// The Guard's own cache owner ID, in the same indexer domain as the workers' IDs.
-    owner_id: String,
     /// Tokens per KV block, as in the workers' KV events.
     block_size: u32,
 }
@@ -172,7 +173,6 @@ pub async fn run_guard_producer(endpoint: Endpoint, config: GuardProducerConfig)
 struct GuardProducer {
     endpoint: Endpoint,
     kv_state_endpoint: EndpointId,
-    owner_id: CacheOwnerId,
     block_size: u32,
     join: GuardJoin,
     /// The published cache owner, with the endpoint and incarnation of the Guard it describes.
@@ -185,19 +185,20 @@ struct GuardProducer {
 
 impl GuardProducer {
     fn new(endpoint: Endpoint, config: GuardProducerConfig) -> Result<Self> {
-        let owner_id = config.owner_id.parse().context("invalid owner_id")?;
         let kv_state_endpoint = EndpointId::from(config.kv_state_endpoint.as_str());
         ensure!(
             kv_state_endpoint.namespace == endpoint.id().namespace,
             "kv_state_endpoint must be in this process's Dynamo namespace"
         );
         ensure!(config.block_size != 0, "block_size cannot be zero");
+        // The owner's stream and learned blocks end with this process, and after a crash a stable
+        // ID would clash with its own old record. So each start uses a new one.
+        let slot = StableDpSlotId::new(rand::random(), IdentitySource::Explicit);
         Ok(Self {
             endpoint,
             kv_state_endpoint,
-            owner_id,
             block_size: config.block_size,
-            join: GuardJoin::new(owner_id),
+            join: GuardJoin::new(slot),
             published: None,
             last_event: Instant::now(),
             logged: None,
@@ -279,17 +280,19 @@ impl GuardProducer {
                 worker_type: WorkerType::Aggregated.to_string(),
                 topology_domains: Default::default(),
             };
+            let cache_owner_id = self.join.owner().context("no cache owner ID yet")?;
             let owner = StandaloneCacheOwner::start(
                 self.endpoint.clone(),
                 self.kv_state_endpoint.clone(),
                 KvStateAgentSlotConfig {
-                    cache_owner_id: self.owner_id,
+                    cache_owner_id,
                     global_dp_rank: RANK,
                     router_hint_source: RouterHintAdvertisement::new(Some(hint_source), true),
                 },
                 self.block_size,
             )
             .await?;
+            tracing::info!(%cache_owner_id, guard = guard.0, "Publishing blocks of the KVCR Guard");
             self.published = Some((owner, guard));
         }
         if let Some((owner, guard)) = &self.published {
@@ -310,6 +313,14 @@ impl GuardProducer {
         let counts = self.join.counts();
         if self.logged != Some(counts) {
             tracing::info!(?counts, "KVCR Guard blocks changed");
+            let all_unknown =
+                |counts: BlockCounts| counts.listed > 0 && counts.unknown == counts.listed;
+            if all_unknown(counts) && !self.logged.is_some_and(all_unknown) {
+                tracing::warn!(
+                    kv_state_endpoint = %self.kv_state_endpoint,
+                    "No worker at this endpoint has described a block of the KVCR Guard"
+                );
+            }
             self.logged = Some(counts);
         }
         Ok(())
@@ -502,7 +513,6 @@ mod tests {
             GuardProducerConfig {
                 address: address.to_string(),
                 kv_state_endpoint: "guard/worker/generate".to_string(),
-                owner_id: owner(1, 2).to_string(),
                 block_size: 4,
             },
         )?;

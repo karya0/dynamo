@@ -16,12 +16,15 @@ use dynamo_kv_events::{
     residency::{ResidencyDomain, StorageTier},
 };
 use dynamo_kv_hashing::ExternalSequenceBlockHash as BlockHash;
-use dynamo_router_protocol::identity::CacheOwnerId;
+use dynamo_router_protocol::identity::{CacheOwnerId, StableDpSlotId};
 
 use crate::guard_producer::RANK;
 
 /// Rows a metadata generation holds before new blocks start the next one.
 const GENERATION_ROWS: usize = 32_768;
+
+/// The worker ID in the events of a Guard's cache owner. Engines' events carry their own.
+const NO_WORKER: u64 = 0;
 
 #[derive(Clone, PartialEq)]
 struct Descriptor {
@@ -49,7 +52,11 @@ pub(crate) struct BlockCounts {
 /// whole generation is dropped. Rows of the blocks in the last [`update`](Self::update) are kept,
 /// however many there are and however long ago it ran.
 pub(crate) struct GuardJoin {
-    owner: CacheOwnerId,
+    slot: StableDpSlotId,
+    /// The Guard's cache owner, in the pool of the first worker that stored a block.
+    owner: Option<CacheOwnerId>,
+    /// Whether a cache owner in another indexer domain was logged.
+    logged_other_domain: bool,
     current: Generation,
     previous: Generation,
     /// The blocks the Guard listed last.
@@ -58,10 +65,12 @@ pub(crate) struct GuardJoin {
 }
 
 impl GuardJoin {
-    /// `owner` is the Guard's standalone cache owner.
-    pub(crate) fn new(owner: CacheOwnerId) -> Self {
+    /// `slot` is the last part of the ID of the Guard's standalone cache owner.
+    pub(crate) fn new(slot: StableDpSlotId) -> Self {
         Self {
-            owner,
+            slot,
+            owner: None,
+            logged_other_domain: false,
             current: Generation::new(),
             previous: Generation::new(),
             held: Vec::new(),
@@ -69,12 +78,17 @@ impl GuardJoin {
         }
     }
 
+    /// The Guard's standalone cache owner, or `None` before a worker stored a block.
+    pub(crate) fn owner(&self) -> Option<CacheOwnerId> {
+        self.owner
+    }
+
     /// Record the metadata of blocks that another cache owner in the same indexer domain stored.
     pub(crate) fn observe(&mut self, event: &RouterEvent) {
-        if !event.state_source.is_some_and(|source| {
-            source != self.owner
-                && source.pool().indexer_domain() == self.owner.pool().indexer_domain()
-        }) || event.storage_tier != StorageTier::HostPinned
+        let Some(source) = event.state_source else {
+            return;
+        };
+        if event.storage_tier != StorageTier::HostPinned
             || event.resolved_residency_domain() != Ok(ResidencyDomain::CacheOwner)
             || event.kv_cache_group.is_some()
         {
@@ -84,6 +98,26 @@ impl GuardJoin {
         let KvCacheEventData::Stored(store) = &event.event.data else {
             return;
         };
+        let owner = match self.owner {
+            Some(owner) => owner,
+            None if event.worker_id == NO_WORKER => return,
+            None => *self
+                .owner
+                .insert(CacheOwnerId::new(source.pool(), self.slot)),
+        };
+        if source.pool().indexer_domain() != owner.pool().indexer_domain() {
+            if !std::mem::replace(&mut self.logged_other_domain, true) {
+                tracing::warn!(
+                    %source,
+                    %owner,
+                    "Ignoring KV events from another indexer domain than the KVCR Guard's"
+                );
+            }
+            return;
+        }
+        if source == owner {
+            return;
+        }
         let mut parent = store.parent_hash;
         for block in &store.blocks {
             let block_parent = parent.replace(block.block_hash);
@@ -215,8 +249,9 @@ impl GuardJoin {
             data,
             dp_rank: RANK,
         };
+        let owner = self.owner.expect("only observed blocks are published");
         let mut event =
-            RouterEvent::with_cache_owner(0, event, StorageTier::HostPinned, self.owner);
+            RouterEvent::with_cache_owner(NO_WORKER, event, StorageTier::HostPinned, owner);
         event.block_id_mapping = mapping.map(Box::new);
         event
     }
@@ -235,7 +270,7 @@ pub(crate) mod tests {
     }
 
     fn join() -> GuardJoin {
-        GuardJoin::new(owner(1, 2))
+        GuardJoin::new(owner(1, 2).slot())
     }
 
     /// `source` stores the blocks `ids` as one chain.
@@ -284,6 +319,15 @@ pub(crate) mod tests {
     fn publishes_held_blocks_described_by_compatible_owners() {
         let mut join = join();
         let held = [BlockHash(1), BlockHash(2)];
+        // The list comes first. Another Guard's cache owner does not decide the indexer domain.
+        assert!(join.update(&held).is_empty());
+        let mut other_guard = store(owner(9, 3), 0, [1]);
+        other_guard.worker_id = NO_WORKER;
+        join.observe(&other_guard);
+        assert_eq!(join.owner(), None);
+        // The first worker does.
+        join.observe(&store(owner(1, 1), 0, [3]));
+        assert_eq!(join.owner(), Some(owner(1, 2)));
         join.observe(&store(owner(9, 1), 0, [1]));
         join.observe(&store(owner(1, 2), 0, [2]));
         assert!(join.update(&held).is_empty());
