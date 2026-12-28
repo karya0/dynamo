@@ -13,8 +13,9 @@ use crate::ThreadPoolIndexer;
 use crate::checkpoint_lanes::LaneBarrier;
 use crate::config::{ApproximateCachePolicyKind, IndexerConfig};
 use crate::prelude::{
-    DpRank, ExternalSequenceBlockHash, KvCacheEventData, LocalBlockHash, OverlapScores,
-    ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, WorkerId, WorkerWithDpRank,
+    DpRank, ExternalSequenceBlockHash, KvCacheEventData, KvCacheStoreData, LocalBlockHash,
+    OverlapScores, ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, StorageTier,
+    WorkerId, WorkerWithDpRank,
 };
 use crate::pruning::PruneConfig;
 use crate::{
@@ -513,6 +514,23 @@ impl Indexer {
                 lower_tier.set_residency_routing_snapshot(snapshot)
             }
             Self::Remote { .. } | Self::None => {}
+        }
+    }
+
+    /// The stores that describe `ids`, for those that some owner holds in host memory. A block can
+    /// be returned more than once.
+    pub async fn find_host_blocks(
+        &self,
+        ids: Vec<ExternalSequenceBlockHash>,
+    ) -> Result<Vec<KvCacheStoreData>, KvRouterError> {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                match lower_tier.get(StorageTier::HostPinned) {
+                    Some(host) => host.find_blocks(ids).await,
+                    None => Ok(Vec::new()),
+                }
+            }
+            Self::Remote { .. } | Self::None => Ok(Vec::new()),
         }
     }
 

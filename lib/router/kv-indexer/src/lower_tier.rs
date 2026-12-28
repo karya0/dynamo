@@ -411,6 +411,19 @@ impl TransitionKey {
     fn parent(self) -> Option<ExternalSequenceBlockHash> {
         (self.parent_hash != ROOT_PARENT).then_some(self.parent_hash)
     }
+
+    /// The store that puts `block_hash` at this edge.
+    fn store_data(self, block_hash: ExternalSequenceBlockHash) -> KvCacheStoreData {
+        KvCacheStoreData {
+            parent_hash: self.parent(),
+            start_position: None,
+            blocks: vec![KvCacheStoredBlockData {
+                block_hash,
+                tokens_hash: self.local_hash,
+                mm_extra_info: None,
+            }],
+        }
+    }
 }
 
 /// Owners of one edge. Only `Single` is inline, so the value stays 16 bytes.
@@ -1171,15 +1184,7 @@ impl LowerTierIndexer {
                     worker_id,
                     KvCacheEvent {
                         event_id,
-                        data: KvCacheEventData::Stored(KvCacheStoreData {
-                            parent_hash: key.parent(),
-                            start_position: None,
-                            blocks: vec![KvCacheStoredBlockData {
-                                block_hash: *block_hash,
-                                tokens_hash: key.local_hash,
-                                mm_extra_info: None,
-                            }],
-                        }),
+                        data: KvCacheEventData::Stored(key.store_data(*block_hash)),
                         dp_rank,
                     },
                     crate::prelude::StorageTier::Device,
@@ -1192,6 +1197,20 @@ impl LowerTierIndexer {
         }
 
         events
+    }
+
+    /// One store for each of `ids` that an owner on this lane holds.
+    fn find_blocks(
+        worker_blocks: &WorkerBlockIndex,
+        ids: &[ExternalSequenceBlockHash],
+    ) -> Vec<KvCacheStoreData> {
+        ids.iter()
+            .filter_map(|id| {
+                let mut owners = worker_blocks.values();
+                let key = owners.find_map(|owner| owner.blocks.get(id))?;
+                Some(key.store_data(*id))
+            })
+            .collect()
     }
 
     fn worker_block_counts(worker_blocks: &WorkerBlockIndex) -> FxHashMap<WorkerWithDpRank, usize> {
@@ -1581,6 +1600,9 @@ impl SyncIndexer for LowerTierIndexer {
                 }
                 WorkerTask::ContainsWorkerBlock { resp, .. } => {
                     let _ = resp.send(false);
+                }
+                WorkerTask::FindBlocks { ids, resp } => {
+                    let _ = resp.send(Self::find_blocks(&worker_blocks, &ids));
                 }
                 WorkerTask::Flush(sender) => {
                     let _ = sender.send(());

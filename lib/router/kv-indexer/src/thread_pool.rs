@@ -834,6 +834,29 @@ impl<T: SyncIndexer> ThreadPoolIndexer<T> {
         Ok(())
     }
 
+    /// One store for each of `ids` that an owner holds. A block held by owners of several lanes
+    /// is returned once per lane.
+    pub(crate) async fn find_blocks(
+        &self,
+        ids: Vec<ExternalSequenceBlockHash>,
+    ) -> Result<Vec<KvCacheStoreData>, KvRouterError> {
+        let ids = Arc::new(ids);
+        let mut receivers = Vec::with_capacity(self.worker_event_channels.len());
+        for (channel, exited) in self.worker_event_channels.iter().zip(&self.thread_exited) {
+            let (resp, receiver) = oneshot::channel();
+            let ids = ids.clone();
+            channel
+                .send(WorkerTask::FindBlocks { ids, resp })
+                .map_err(|_| KvRouterError::IndexerOffline)?;
+            receivers.push((receiver, exited));
+        }
+        let mut blocks = Vec::new();
+        for (receiver, exited) in receivers {
+            blocks.extend(await_lane_reply(receiver, exited).await?);
+        }
+        Ok(blocks)
+    }
+
     /// Wait until every worker queue has completed tasks accepted before this call.
     ///
     /// This is a FIFO progress barrier, not an event-result acknowledgement. Ordinary

@@ -4,6 +4,8 @@
 #[cfg(feature = "bench")]
 use std::time::Instant;
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -327,6 +329,11 @@ pub enum WorkerTask {
         worker: WorkerWithDpRank,
         block_hash: ExternalSequenceBlockHash,
         resp: oneshot::Sender<bool>,
+    },
+    /// Look up blocks by ID, whoever owns them.
+    FindBlocks {
+        ids: Arc<Vec<ExternalSequenceBlockHash>>,
+        resp: oneshot::Sender<Vec<KvCacheStoreData>>,
     },
     Flush(oneshot::Sender<()>),
     /// Keep live per-rank block counts in these counters from now on.

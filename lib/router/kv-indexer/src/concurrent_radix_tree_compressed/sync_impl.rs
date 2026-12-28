@@ -184,6 +184,10 @@ impl SyncIndexer for ConcurrentRadixTreeCompressed {
                     let resident = lookup.contains(worker, block_hash);
                     let _ = resp.send(resident);
                 }
+                // Only lower tiers are searched by block ID.
+                WorkerTask::FindBlocks { resp, .. } => {
+                    let _ = resp.send(Vec::new());
+                }
                 WorkerTask::Flush(sender) => {
                     // A flush offers every dead leaf this lane queued for unlinking first.
                     self.drain_pending_unlinks(&mut lookup, None);

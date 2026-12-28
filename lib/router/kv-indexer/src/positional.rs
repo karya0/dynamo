@@ -307,6 +307,10 @@ impl SyncIndexer for PositionalIndexer {
                         .is_some_and(|worker_blocks| worker_blocks.contains_key(&block_hash));
                     let _ = resp.send(resident);
                 }
+                // Only lower tiers are searched by block ID.
+                WorkerTask::FindBlocks { resp, .. } => {
+                    let _ = resp.send(Vec::new());
+                }
                 WorkerTask::Flush(sender) => {
                     let _ = sender.send(());
                 }
