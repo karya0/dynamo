@@ -18,8 +18,10 @@ use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use super::crd::DynamoWorkerMetadata;
 use super::utils::{KubeDiscoveryMode, PodInfo, extract_endpoint_info, extract_ready_containers};
 
+mod pod_sources;
 mod state;
 
+use pod_sources::PodSources;
 use state::{
     BatchChanges, CachedCrMetadata, JoinTable, ReadinessEntry, ReadinessIndex, StateChange,
 };
@@ -299,6 +301,7 @@ impl DiscoveryDaemon {
             cr_reader,
             readiness_rx,
             cr_rx,
+            pod_sources::watch(self.kube_client, &self.pod_info.pod_namespace),
             self.starting_model_cards,
             &outputs,
             &self.cancel_token,
@@ -328,11 +331,13 @@ async fn starting_model_cards_included(flag: &mut watch::Receiver<bool>) {
 /// Each reflector sends one `Rebuild` after its initial list. `Ready` waits for both, because
 /// only then does the join table hold every instance the cluster had at start. Returns `Ok` on
 /// cancellation and an error when a reflector stream ends.
+#[allow(clippy::too_many_arguments)]
 async fn event_loop(
     source: DiscoverySource,
     cr_reader: reflector::Store<DynamoWorkerMetadata>,
     mut readiness_rx: mpsc::Receiver<ReadinessEvent>,
     mut cr_rx: mpsc::Receiver<CrEvent>,
+    mut pod_sources_rx: mpsc::Receiver<PodSources>,
     mut starting_model_cards: watch::Receiver<bool>,
     outputs: &DaemonOutputs,
     cancel_token: &CancellationToken,
@@ -380,6 +385,9 @@ async fn event_loop(
                     &mut join_table,
                     &mut changes,
                 );
+            }
+            Some(sources) = pod_sources_rx.recv() => {
+                join_table.replace_pod_sources(sources, &mut changes);
             }
             // Starting workers already in the table publish their cards now, without waiting
             // for another EndpointSlice update.
@@ -703,6 +711,7 @@ mod tests {
                     cr_reader,
                     readiness_rx,
                     cr_rx,
+                    mpsc::channel(1).1,
                     watch::channel(false).1,
                     &outputs,
                     &cancel_token,
@@ -804,6 +813,7 @@ mod tests {
                     cr_reader,
                     readiness_rx,
                     cr_rx,
+                    mpsc::channel(1).1,
                     starting_model_cards_rx,
                     &outputs,
                     &cancel_token,

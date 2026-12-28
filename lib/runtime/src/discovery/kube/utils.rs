@@ -11,7 +11,7 @@ use std::path::Path;
 
 use crate::config::environment_names::discovery;
 
-const INSTANCE_ID_MASK: u64 = 0x001F_FFFF_FFFF_FFFFu64;
+pub(super) const INSTANCE_ID_MASK: u64 = 0x001F_FFFF_FFFF_FFFFu64;
 const MAIN_CONTAINER_NAME: &str = "main";
 
 /// Kube discovery mode.

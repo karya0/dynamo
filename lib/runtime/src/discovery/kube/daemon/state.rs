@@ -8,6 +8,8 @@ use crate::discovery::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::pod_sources::PodSources;
+
 #[derive(Clone)]
 pub(super) struct CachedCrMetadata {
     pub(super) metadata: Arc<DiscoveryMetadata>,
@@ -147,6 +149,8 @@ pub(super) struct JoinTable {
     left: HashMap<String, ReadinessEntry>,
     right: HashMap<String, CachedCrMetadata>,
     pub(super) known: HashMap<u64, Arc<DiscoveryMetadata>>,
+    /// The keys in `known` of event sources that come from their Pod alone, without a CR.
+    pod_sources: Vec<u64>,
     /// When false, a starting entry publishes nothing, as if it were not listed.
     include_starting_model_cards: bool,
 }
@@ -157,6 +161,7 @@ impl JoinTable {
             left: HashMap::new(),
             right: HashMap::new(),
             known: HashMap::new(),
+            pod_sources: Vec::new(),
             include_starting_model_cards: false,
         }
     }
@@ -251,6 +256,18 @@ impl JoinTable {
         let keys: HashSet<String> = self.right.keys().chain(next.keys()).cloned().collect();
         for cr_key in keys {
             self.set_cr(cr_key.clone(), next.remove(&cr_key), changes);
+        }
+    }
+
+    pub(super) fn replace_pod_sources(&mut self, next: PodSources, changes: &mut BatchChanges) {
+        for id in std::mem::take(&mut self.pod_sources) {
+            changes.capture(id, &self.known);
+            self.known.remove(&id);
+        }
+        for (id, metadata) in next {
+            changes.capture(id, &self.known);
+            self.known.insert(id, metadata);
+            self.pod_sources.push(id);
         }
     }
 
